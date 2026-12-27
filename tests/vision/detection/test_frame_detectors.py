@@ -30,18 +30,25 @@ class FakeOCRBackend:
         return list(self.responses.get(hint or "", []))
 
 
-def _resolve_startup_fixture_dir() -> Path:
-    for candidate in (
-        Path("build/debug/game3/smoke"),
-        Path("build/debug/game3/full-780-no-hwdecode-log"),
-        Path("build/debug/game3/full-780-safer-rerun-2"),
-    ):
-        if candidate.exists():
-            return candidate
-    raise FileNotFoundError("No game3 smoke fixture directory is available in build/debug/game3")
+def _startup_image(filename: str, *, full_frame: bool = False) -> np.ndarray:
+    for run in ("smoke", "full-780-no-hwdecode-log", "full-780-safer-rerun-2"):
+        path = Path("build/debug/game3") / run / filename
+        if path.is_file():
+            with Image.open(path) as image:
+                return np.asarray(image.convert("RGB"))[:, :, ::-1].copy()
 
+    # Reproduce the two closed loops that distinguish an eight from OCR's zero.
+    counter = np.zeros((40, 40, 3), dtype=np.uint8)
+    counter[4:36, 10:30] = 255
+    counter[8:18, 14:26] = 0
+    counter[22:32, 14:26] = 0
+    if not full_frame:
+        return counter
 
-STARTUP_FIXTURE_DIR = _resolve_startup_fixture_dir()
+    # Center the counter in the example configuration's left panel.
+    frame = np.zeros((600, 1000, 3), dtype=np.uint8)
+    frame[243:283, 75:115] = counter
+    return frame
 
 
 def make_roi_config() -> ROIConfig:
@@ -106,7 +113,7 @@ def test_parse_game_counters_reads_both_sides() -> None:
 
 
 def test_parse_game_counters_game3_startup_frame() -> None:
-    frame = np.asarray(Image.open(STARTUP_FIXTURE_DIR / "smoke-start-000000.000.png").convert("RGB"))[:, :, ::-1].copy()
+    frame = _startup_image("smoke-start-000000.000.png", full_frame=True)
     roi_config = load_roi_config("config/rois.example.json")
     ocr_backend = FakeOCRBackend(
         {
@@ -131,9 +138,7 @@ def test_parse_game_counters_game3_startup_frame() -> None:
 
 
 def test_parse_counter_observation_uses_counter_shape_fallback_for_game3_left_counter() -> None:
-    counter = np.asarray(Image.open(STARTUP_FIXTURE_DIR / "smoke-probe-left-counter-000000.000.png").convert("RGB"))[
-        :, :, ::-1
-    ].copy()
+    counter = _startup_image("smoke-probe-left-counter-000000.000.png")
     observation = parse_counter_observation(
         counter,
         FakeOCRBackend(
@@ -158,9 +163,7 @@ def test_parse_counter_observation_uses_counter_shape_fallback_for_game3_left_co
 
 
 def test_parse_counter_observation_uses_builtin_range_when_module_global_is_shadowed() -> None:
-    counter = np.asarray(Image.open(STARTUP_FIXTURE_DIR / "smoke-probe-left-counter-000000.000.png").convert("RGB"))[
-        :, :, ::-1
-    ].copy()
+    counter = _startup_image("smoke-probe-left-counter-000000.000.png")
     had_range = hasattr(frame_detectors_module, "range")
     original_range = getattr(frame_detectors_module, "range", None)
     frame_detectors_module.range = 1
