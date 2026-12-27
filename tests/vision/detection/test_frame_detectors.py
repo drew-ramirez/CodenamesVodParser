@@ -234,6 +234,16 @@ def test_winner_banner_detector_recognizes_end_messages() -> None:
     assert winner_banner_visible(frame, roi_config, ocr_backend)
 
 
+def test_counter_digit_estimator_handles_empty_tiny_float_and_noncontiguous_masks() -> None:
+    assert frame_detectors_module._estimate_counter_digit(np.zeros((0, 0, 3), dtype=np.uint8)) == (None, 0.0)
+    assert frame_detectors_module._estimate_counter_digit(np.zeros((2, 2), dtype=np.uint8)) == (None, 0.0)
+    noncontiguous = np.full((20, 20, 3), 255.0, dtype=np.float32)[::2, ::2]
+    digit, confidence = frame_detectors_module._estimate_counter_digit(noncontiguous)
+    assert digit in {None, 1, 8}
+    assert 0.0 <= confidence <= 1.0
+    assert frame_detectors_module._count_mask_holes(np.zeros((2, 2), dtype=bool)) == (0, [])
+
+
 def test_make_board_fingerprint_changes_with_board_pixels() -> None:
     roi_config = make_roi_config()
     first = np.zeros((600, 1000, 3), dtype=np.uint8)

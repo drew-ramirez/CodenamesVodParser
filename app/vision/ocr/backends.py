@@ -14,6 +14,7 @@ from typing import Any, Literal
 import numpy as np
 
 from app.core.models import ImageBoundingBox, OCRDetection
+from app.vision.array_utils import normalize_image_array
 from app.vision.ocr.preprocessing import OCRBackend
 
 OCR_PREFLIGHT_SENTINEL = "__OCR_PREFLIGHT__"
@@ -58,6 +59,20 @@ def create_ocr_backend(
         return PaddleOCRBackend(**kwargs)
     if backend_name == "easyocr":
         return EasyOCRBackend(**kwargs)
+    raise ValueError(f"Unsupported OCR backend: {backend_name}")
+
+
+def build_ocr_backend_kwargs(
+    backend_name: Literal["paddle", "easyocr"],
+    ocr_device: str | None,
+) -> dict[str, object]:
+    """Normalize CLI OCR device settings into backend-specific kwargs."""
+
+    normalized_device = "cpu" if ocr_device is None else str(ocr_device).strip().lower()
+    if backend_name == "easyocr":
+        return {"gpu": normalized_device.startswith("gpu")}
+    if backend_name == "paddle":
+        return {"device": "gpu:0" if normalized_device == "gpu" else normalized_device}
     raise ValueError(f"Unsupported OCR backend: {backend_name}")
 
 
@@ -119,13 +134,20 @@ def create_ocr_backend_with_preflight(
 ) -> OCRBackend:
     """Preflight OCR initialization in a subprocess, then create the backend locally."""
 
-    preflight_ocr_backend(
-        backend_name,
-        timeout_sec=timeout_sec,
-        python_executable=python_executable,
-        **kwargs,
-    )
+    if not _should_skip_ocr_preflight(backend_name, kwargs):
+        preflight_ocr_backend(
+            backend_name,
+            timeout_sec=timeout_sec,
+            python_executable=python_executable,
+            **kwargs,
+        )
     return create_ocr_backend(backend_name, **kwargs)
+
+
+def _should_skip_ocr_preflight(backend_name: str, kwargs: dict[str, Any]) -> bool:
+    """Avoid double-initializing native GPU OCR stacks known to crash on Windows."""
+
+    return backend_name == "easyocr" and bool(kwargs.get("gpu")) and sys.platform == "win32"
 
 
 def _parse_preflight_response(stdout: str) -> dict[str, Any] | None:
@@ -206,6 +228,7 @@ class PaddleOCRBackend:
         del hint
         if self._client is None:
             raise OCRBackendError("PaddleOCR backend was not initialized")
+        image = normalize_image_array(image)
         rgb_image = image[:, :, ::-1] if image.ndim == 3 and image.shape[2] == 3 else image
         if hasattr(self._client, "predict"):
             raw_results = self._client.predict(
@@ -360,6 +383,7 @@ class EasyOCRBackend:
     ) -> list[OCRDetection]:
         if self._reader is None:
             raise OCRBackendError("EasyOCR backend was not initialized")
+        image = normalize_image_array(image)
         rgb_image = image[:, :, ::-1] if image.ndim == 3 and image.shape[2] == 3 else image
         readtext_kwargs = self._build_readtext_kwargs(hint)
         try:

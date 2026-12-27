@@ -138,7 +138,7 @@ def _observe_clue_candidate(
         pending.sources.add(source)
         pending.banner_confirmed = pending.banner_confirmed or banner_confirmed
         pending.visible_log_confirmed = pending.visible_log_confirmed or visible_log_confirmed
-        pending.contamination_flags.update(contamination_flags)
+        pending.contamination_flags = set(contamination_flags)
         pending.saw_same_frame_guesses = pending.saw_same_frame_guesses or saw_same_frame_guesses
         if candidate.confidence >= pending.event.confidence:
             pending.event = candidate
@@ -279,7 +279,16 @@ def _should_replace_stale_active_clue_with_pending(
         return False
     if not (pending.banner_confirmed and pending.visible_log_confirmed):
         return False
-    if pending.consecutive_frames < 2 or pending.contamination_flags:
+    if pending.contamination_flags:
+        return False
+    if _active_window_count_satisfied(runtime_state.history, active_window):
+        return True
+    if _pending_clue_is_strong_successor_for_active_window(
+        active_window,
+        pending,
+    ):
+        return True
+    if pending.consecutive_frames < 2:
         return False
     if "banner" in active_window.sources:
         return False
@@ -288,6 +297,26 @@ def _should_replace_stale_active_clue_with_pending(
     if _active_window_has_attached_guesses(runtime_state.history, active_window):
         return False
     if _is_low_confidence_fragment_of_active_clue(active_window, pending.event):
+        return False
+    return True
+
+
+def _pending_clue_is_strong_successor_for_active_window(
+    active_window: ActiveClueWindow,
+    pending: PendingClueCandidate,
+) -> bool:
+    if _is_low_confidence_fragment_of_active_clue(active_window, pending.event):
+        return False
+    if _clue_signature_exactly_matches_window(pending.event, active_window):
+        return False
+    if pending.consecutive_frames < 3:
+        return False
+    if pending.strict_signature_frames < 2:
+        return False
+    if pending.best_confidence < 0.86:
+        return False
+    active_age_sec = pending.last_seen_ts - active_window.first_seen_ts
+    if active_age_sec < 20.0:
         return False
     return True
 
@@ -559,6 +588,16 @@ def _update_active_clue_window(
     if _find_matching_clue_index_anywhere(runtime_state.history, clue_event) is None:
         return
 
+    if current_window is not None and not _clue_signature_exactly_matches_window(clue_event, current_window):
+        runtime_state.recently_closed_clue = RecentlyClosedClue(
+            clue_text=current_window.clue_text,
+            clue_count=current_window.clue_count,
+            team_color=current_window.team_color,
+            closed_at_ts=timestamp_sec,
+            confidence=current_window.confidence,
+            sources=set(current_window.sources),
+        )
+
     runtime_state.active_clue_window = ActiveClueWindow(
         clue_text=clue_event.clue_text,
         clue_count=clue_event.clue_count,
@@ -568,7 +607,6 @@ def _update_active_clue_window(
         confidence=clue_event.confidence,
         sources={source},
     )
-    runtime_state.recently_closed_clue = None
 
 
 def _should_suppress_same_team_clue_candidate(
@@ -871,8 +909,19 @@ def _active_window_has_unresolved_guesses(
     attached_guess_count = _count_active_window_resolved_guesses(history, active_window)
     clue_count_text = str(active_window.clue_count or "").strip()
     if clue_count_text.isdigit():
-        return attached_guess_count < int(clue_count_text)
+        return attached_guess_count < _numeric_clue_guess_limit(clue_count_text)
     return attached_guess_count == 0
+
+
+def _active_window_count_satisfied(
+    history: Sequence[ClueEvent | GuessEvent],
+    active_window: ActiveClueWindow,
+) -> bool:
+    clue_count_text = str(active_window.clue_count or "").strip()
+    resolved_guess_count = _count_active_window_resolved_guesses(history, active_window)
+    if clue_count_text.isdigit():
+        return resolved_guess_count >= int(clue_count_text)
+    return resolved_guess_count > 0
 
 
 def _active_window_recovery_target_count(
@@ -887,3 +936,7 @@ def _active_window_recovery_target_count(
     if clue_count_text.isdigit():
         return max(0, int(clue_count_text) - resolved_guess_count)
     return 0 if resolved_guess_count > 0 else 1
+
+
+def _numeric_clue_guess_limit(clue_count_text: str) -> int:
+    return int(clue_count_text) + 1

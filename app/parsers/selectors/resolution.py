@@ -160,8 +160,26 @@ def _explicit_reference_templates(
 
 def _extract_name_pill(chip_image) -> Any:
     height, width = chip_image.shape[:2]
-    # The selector label consistently sits in a lower-left band beneath the avatar.
-    # A fixed crop is more stable than trying to chase dark separators via components.
+    search = chip_image[
+        max(0, int(height * 0.18)) : min(height, max(1, int(height * 0.46))),
+        0 : max(1, int(width * 0.48)),
+    ]
+    if search.size != 0:
+        hsv = cv2.cvtColor(search, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (0, 45, 25), (180, 255, 240))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            contour = max(contours, key=cv2.contourArea)
+            x, y, w, h = cv2.boundingRect(contour)
+            if w >= max(6, int(width * 0.08)) and h >= max(4, int(height * 0.025)):
+                y_offset = max(0, int(height * 0.18))
+                pad_x = max(2, int(w * 0.08))
+                pad_y = max(1, int(h * 0.18))
+                left = max(0, x - pad_x)
+                right = min(width, x + w + pad_x)
+                top = max(0, y_offset + y - pad_y)
+                bottom = min(height, y_offset + y + h + pad_y)
+                return chip_image[top:bottom, left:right].copy()
     top = max(0, int(height * 0.18))
     bottom = min(height, max(top + 1, int(height * 0.40)))
     right = max(1, int(width * 0.34))
@@ -680,6 +698,34 @@ def resolve_selector_fields_inplace(
                     selector_confidence=resolved_confidence,
                 )
                 continue
+            if resolved_candidates:
+                top_candidate = resolved_candidates[0]
+                runner_up = resolved_candidates[1] if len(resolved_candidates) > 1 else None
+                top_name = str(top_candidate.get("display_name") or "")
+                top_score = float(top_candidate.get("composite_score") or 0.0)
+                runner_up_score = 0.0 if runner_up is None else float(runner_up.get("composite_score") or 0.0)
+                score_gap = top_score - runner_up_score
+                if top_name and top_score >= 0.4 and score_gap >= 0.025:
+                    _set_selector_resolution(
+                        guess,
+                        selector_name=top_name,
+                        selector_source="selector_candidates",
+                        selector_confidence=min(0.78, 0.64 + (top_score * 0.18) + (score_gap * 2.0)),
+                    )
+                    continue
+                if (
+                    top_name
+                    and len(turn.get("guesses", [])) == 1
+                    and top_score >= 0.41
+                    and score_gap >= 0.006
+                ):
+                    _set_selector_resolution(
+                        guess,
+                        selector_name=top_name,
+                        selector_source="selector_candidates",
+                        selector_confidence=min(0.7, 0.58 + (top_score * 0.16) + (score_gap * 1.5)),
+                    )
+                    continue
 
             parsed_player_name = collapse_whitespace(str(guess.get("player_name") or ""))
             if len(operative_names) <= 2 and parsed_player_name and parsed_player_name.casefold() != "unknown":

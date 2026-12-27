@@ -66,6 +66,67 @@ def _save_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _selector_analysis_payload(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Normalize legacy/root and smoke analysis shapes for selector attribution."""
+
+    if "turns" in analysis and "clip_path" in analysis:
+        return analysis
+
+    game_record = analysis.get("game_record")
+    if not isinstance(game_record, dict):
+        return analysis
+
+    clip_path = analysis.get("clip_path") or analysis.get("vod_url")
+    if not clip_path:
+        return analysis
+
+    return {
+        "clip_path": clip_path,
+        "vod_url": analysis.get("vod_url") or clip_path,
+        "roster": analysis.get("roster") or game_record.get("players", []),
+        "board_words": analysis.get("board_words", []),
+        "turns": game_record.get("turns", []),
+        "start_sec": analysis.get("requested_start_sec") or game_record.get("start_sec"),
+        "stop_sec": analysis.get("stop_sec") or game_record.get("end_sec"),
+        "winner_team": game_record.get("winner_team"),
+        "win_reason": game_record.get("win_reason"),
+    }
+
+
+def _write_selector_enriched_analysis(
+    *,
+    original_analysis: dict[str, Any],
+    selector_results: dict[str, Any],
+    output_path: Path,
+    ocr_backend,
+    analysis_reference_path: Path | None,
+) -> dict[str, Any]:
+    from app.parsers.selectors.resolution import (
+        merge_selector_results_into_analysis,
+        resolve_selector_fields_inplace,
+    )
+
+    selector_payload = _selector_analysis_payload(original_analysis)
+    merge_selector_results_into_analysis(selector_payload, selector_results)
+    resolve_selector_fields_inplace(
+        selector_payload,
+        ocr_backend=ocr_backend,
+        analysis_reference_path=analysis_reference_path,
+    )
+
+    enriched = json.loads(json.dumps(original_analysis))
+    game_record = enriched.get("game_record")
+    if isinstance(game_record, dict):
+        game_record["turns"] = selector_payload.get("turns", [])
+        enriched["game_record"] = game_record
+    else:
+        enriched["turns"] = selector_payload.get("turns", [])
+    enriched["selector_attribution"] = selector_results
+    enriched["selector_attribution_notes"] = selector_payload.get("selector_attribution_notes", {})
+    _save_json(output_path, enriched)
+    return enriched
+
+
 def _operative_display_names(analysis_roster: list[dict[str, Any]], *, team_color: str) -> list[str]:
     names: list[str] = []
     for player in analysis_roster:
@@ -311,12 +372,42 @@ def _select_representative_crop_index(crops: list[np.ndarray], detection_scores:
     )
 
 
-def _extract_name_pill(chip_image: np.ndarray) -> np.ndarray:
+def _extract_fixed_name_pill(chip_image: np.ndarray) -> np.ndarray:
     height, width = chip_image.shape[:2]
     top = max(0, int(height * 0.18))
     bottom = min(height, max(top + 1, int(height * 0.40)))
     right = max(1, int(width * 0.34))
     return chip_image[top:bottom, 0:right].copy()
+
+
+def _extract_detected_name_pill(chip_image: np.ndarray) -> np.ndarray | None:
+    height, width = chip_image.shape[:2]
+    search = chip_image[
+        max(0, int(height * 0.18)) : min(height, max(1, int(height * 0.46))),
+        0 : max(1, int(width * 0.48)),
+    ]
+    if search.size != 0:
+        hsv = cv2.cvtColor(search, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (0, 45, 25), (180, 255, 240))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            contour = max(contours, key=cv2.contourArea)
+            x, y, w, h = cv2.boundingRect(contour)
+            if w >= max(6, int(width * 0.08)) and h >= max(4, int(height * 0.025)):
+                y_offset = max(0, int(height * 0.18))
+                pad_x = max(2, int(w * 0.08))
+                pad_y = max(1, int(h * 0.18))
+                left = max(0, x - pad_x)
+                right = min(width, x + w + pad_x)
+                top = max(0, y_offset + y - pad_y)
+                bottom = min(height, y_offset + y + h + pad_y)
+                return chip_image[top:bottom, left:right].copy()
+    return None
+
+
+def _extract_name_pill(chip_image: np.ndarray) -> np.ndarray:
+    detected = _extract_detected_name_pill(chip_image)
+    return detected if detected is not None else _extract_fixed_name_pill(chip_image)
 
 
 def _extract_identity_block(chip_image: np.ndarray) -> np.ndarray:
@@ -382,37 +473,52 @@ def _score_candidates(
     chip_image: np.ndarray,
     references: list[ReferenceIdentity],
 ) -> list[dict[str, Any]]:
-    pill_image = _extract_name_pill(chip_image)
+    fixed_pill_image = _extract_fixed_name_pill(chip_image)
+    detected_pill_image = _extract_detected_name_pill(chip_image)
     identity_block = _extract_identity_block(chip_image)
     avatar_panel = _extract_avatar_panel(chip_image)
-    pill_features = _extract_bright_text_features(pill_image)
     identity_hash = average_hash(identity_block)
-    scored: list[dict[str, Any]] = []
-    for reference in references:
-        ref_features = _extract_bright_text_features(reference.name_image)
-        pill_distance = _feature_distance(pill_features, ref_features)
-        avatar_distance = float(_hamming_distance(identity_hash, reference.avatar_hash))
-        template_score = _template_similarity(pill_image, reference.name_image)
-        avatar_template_score = _template_similarity(avatar_panel, reference.avatar_image)
-        name_shape_score = 1.0 / (1.0 + pill_distance)
-        avatar_hash_score = 1.0 / (1.0 + avatar_distance)
-        composite_score = (
-            name_shape_score * 0.28
-            + avatar_hash_score * 0.12
-            + template_score * 0.2
-            + avatar_template_score * 0.4
-        )
-        scored.append(
-            {
-                "display_name": reference.display_name,
-                "pill_distance": round(pill_distance, 4),
-                "avatar_hamming": int(avatar_distance),
-                "template_score": round(template_score, 4),
-                "avatar_template_score": round(avatar_template_score, 4),
-                "composite_score": round(composite_score, 4),
-            }
-        )
-    return sorted(scored, key=lambda item: item["composite_score"], reverse=True)
+
+    def score_with_pill(pill_image: np.ndarray) -> list[dict[str, Any]]:
+        pill_features = _extract_bright_text_features(pill_image)
+        scored: list[dict[str, Any]] = []
+        for reference in references:
+            ref_features = _extract_bright_text_features(reference.name_image)
+            pill_distance = _feature_distance(pill_features, ref_features)
+            avatar_distance = float(_hamming_distance(identity_hash, reference.avatar_hash))
+            template_score = _template_similarity(pill_image, reference.name_image)
+            avatar_template_score = _template_similarity(avatar_panel, reference.avatar_image)
+            name_shape_score = 1.0 / (1.0 + pill_distance)
+            avatar_hash_score = 1.0 / (1.0 + avatar_distance)
+            composite_score = (
+                name_shape_score * 0.28
+                + avatar_hash_score * 0.12
+                + template_score * 0.2
+                + avatar_template_score * 0.4
+            )
+            scored.append(
+                {
+                    "display_name": reference.display_name,
+                    "pill_distance": round(pill_distance, 4),
+                    "avatar_hamming": int(avatar_distance),
+                    "template_score": round(template_score, 4),
+                    "avatar_template_score": round(avatar_template_score, 4),
+                    "composite_score": round(composite_score, 4),
+                }
+            )
+        return sorted(scored, key=lambda item: item["composite_score"], reverse=True)
+
+    fixed_scores = score_with_pill(fixed_pill_image)
+    if detected_pill_image is None:
+        return fixed_scores
+    detected_scores = score_with_pill(detected_pill_image)
+
+    def top_gap(scores: list[dict[str, Any]]) -> float:
+        if len(scores) < 2:
+            return float(scores[0].get("composite_score") or 0.0) if scores else 0.0
+        return float(scores[0].get("composite_score") or 0.0) - float(scores[1].get("composite_score") or 0.0)
+
+    return detected_scores if top_gap(detected_scores) > top_gap(fixed_scores) else fixed_scores
 
 
 def _reference_timestamp_sec(analysis: dict[str, Any]) -> float:
@@ -449,6 +555,7 @@ def attribute_selectors_from_analysis(
     fps: float,
     turn_indexes: set[int] | None = None,
 ) -> dict[str, Any]:
+    analysis = _selector_analysis_payload(analysis)
     clip_reference = analysis["clip_path"]
     if isinstance(clip_reference, str) and (
         clip_reference.startswith("https://") or clip_reference.startswith("http://")
@@ -457,10 +564,13 @@ def attribute_selectors_from_analysis(
     else:
         clip_path = Path(clip_reference)
         if not clip_path.is_absolute():
-            if analysis_reference_path is not None:
+            cwd_candidate = Path.cwd() / clip_path
+            if cwd_candidate.exists():
+                clip_path = cwd_candidate
+            elif analysis_reference_path is not None:
                 clip_path = analysis_reference_path.parent.parent.parent / clip_path
             else:
-                clip_path = Path.cwd() / clip_path
+                clip_path = cwd_candidate
 
     output_dir.mkdir(parents=True, exist_ok=True)
     backend_kwargs = {"gpu": _normalized_device_is_gpu(ocr_device)}
@@ -686,8 +796,9 @@ def attribute_selectors(
 
 def main() -> int:
     args = _parse_args()
+    analysis_path = Path(args.analysis_json)
     result = attribute_selectors(
-        analysis_json_path=Path(args.analysis_json),
+        analysis_json_path=analysis_path,
         roi_config_path=Path(args.roi_config),
         output_dir=Path(args.output_dir),
         ffmpeg_path=args.ffmpeg_path,
@@ -700,10 +811,23 @@ def main() -> int:
     )
     output_json = Path(args.output_dir) / "selector-attribution.json"
     _save_json(output_json, result)
+    resolve_backend = create_ocr_backend_with_preflight(
+        args.ocr_backend,
+        gpu=_normalized_device_is_gpu(args.ocr_device),
+    )
+    enriched_json = Path(args.output_dir) / "analysis-with-selectors.json"
+    _write_selector_enriched_analysis(
+        original_analysis=_load_json(analysis_path),
+        selector_results=result,
+        output_path=enriched_json,
+        ocr_backend=resolve_backend,
+        analysis_reference_path=analysis_path,
+    )
     print(
         json.dumps(
             {
                 "output_json": str(output_json),
+                "enriched_analysis_json": str(enriched_json),
                 "guess_count": len(result.get("guesses", [])),
                 "reference_timestamp_sec": result.get("reference_timestamp_sec"),
             },

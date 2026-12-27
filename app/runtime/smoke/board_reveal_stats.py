@@ -66,7 +66,14 @@ def detect_revealed_card_color(
     hue, saturation, value = map(float, mean_hsv[:3])
     if red > blue + 40.0 and red > green + 25.0 and saturation > 110.0:
         return CardColor.RED
-    if blue > red + 28.0 and blue > green + 15.0 and 75.0 <= hue <= 135.0 and saturation > 95.0:
+    strong_blue = saturation > 95.0
+    muted_high_delta_blue = saturation > 80.0 and delta_bgr > 140.0
+    if (
+        blue > red + 28.0
+        and blue > green + 15.0
+        and 75.0 <= hue <= 135.0
+        and (strong_blue or muted_high_delta_blue)
+    ):
         return CardColor.BLUE
     if value < 70.0 and saturation < 125.0:
         return CardColor.BLACK

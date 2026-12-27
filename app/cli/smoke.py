@@ -51,7 +51,7 @@ from app.runtime.smoke.observations import (
     _should_replace_roster_name,
 )
 from app.runtime.smoke.runtime_models import SmokeChangeEvent, SmokeParseResult
-from app.vision.ocr.backends import create_ocr_backend_with_preflight
+from app.vision.ocr.backends import build_ocr_backend_kwargs, create_ocr_backend_with_preflight
 from app.vision.ocr.preprocessing import collapse_whitespace
 from app.infra.vod_source import VodSource
 
@@ -92,23 +92,63 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ocr-backend", choices=("paddle", "easyocr"), default="easyocr")
     parser.add_argument("--ocr-device", default=None, help="OCR device, e.g. cpu or gpu:0")
     parser.add_argument("--snapshot-dir", default="debug_snapshots/smoke")
+    parser.add_argument(
+        "--debug-mode",
+        choices=("full", "lean", "off"),
+        default="lean",
+        help="Control smoke debug artifacts. 'full' includes OCR-heavy ROI probes; 'lean' keeps core snapshots.",
+    )
+    parser.add_argument(
+        "--visible-log-mode",
+        choices=("semantic_fast", "full"),
+        default="semantic_fast",
+        help="Control visible-log OCR detail. semantic_fast relies on board/banner evidence and avoids row fallback OCR.",
+    )
+    parser.add_argument(
+        "--parse-goal",
+        choices=("stats", "track_record"),
+        default="stats",
+        help="stats runs the full semantic parser; track_record only captures roster and game outcome.",
+    )
     parser.add_argument("--vod-id", default="smoke")
     parser.add_argument("--game-index", type=int, default=0)
     parser.add_argument("--stream-quality", default="best")
     parser.add_argument("--ffmpeg-path", default=settings.ffmpeg_path)
     parser.add_argument("--process-timeout", type=float, default=180.0)
+    parser.add_argument("--vod-cache-dir", default=None)
+    parser.add_argument("--cache-policy", choices=("off", "read", "write", "refresh"), default="off")
+    parser.add_argument("--cache-max-age", type=float, default=None, help="Maximum cached section age in seconds.")
+    parser.add_argument("--cache-max-bytes", type=int, default=None)
     parser.add_argument("--quiet-progress", action="store_true")
     parser.add_argument("--output-json", default=None, help="Optional path to write the final smoke result JSON.")
+    parser.add_argument("--checkpoint-json", default=None, help="Optional path to update with partial smoke results.")
+    parser.add_argument("--checkpoint-interval", type=float, default=30.0)
     parser.add_argument(
         "--seed-analysis-json",
         default=None,
         help="Optional existing analysis JSON to seed roster and board words for stitched acceptance runs.",
+    )
+    parser.add_argument(
+        "--seed-roster-only",
+        action="store_true",
+        help=(
+            "Load only roster from --seed-analysis-json, leaving board words and "
+            "history unseeded."
+        ),
+    )
+    parser.add_argument(
+        "--seed-history-from-analysis",
+        action="store_true",
+        help="Also seed clue/guess history from --seed-analysis-json. Off by default to avoid truth injection.",
     )
     return parser
 
 
 def _load_seeded_runtime_inputs(
     analysis_json_path: str | None,
+    *,
+    include_history: bool = False,
+    include_board_words: bool = True,
 ) -> tuple[list[PlayerRosterEntry] | None, list[str] | None, list[ClueEvent | GuessEvent] | None]:
     if not analysis_json_path:
         return None, None, None
@@ -136,14 +176,19 @@ def _load_seeded_runtime_inputs(
             )
         )
 
-    board_words_payload = payload.get("board_words", [])
-    if not isinstance(board_words_payload, list):
-        raise TypeError("seed analysis board_words must be a list")
-    seeded_board_words = [str(word).strip().upper() for word in board_words_payload]
-    if seeded_board_words and len(seeded_board_words) != 25:
-        raise ValueError("seed analysis board_words must contain exactly 25 items")
+    seeded_board_words: list[str] = []
+    if include_board_words:
+        board_words_payload = payload.get("board_words", [])
+        if not isinstance(board_words_payload, list):
+            raise TypeError("seed analysis board_words must be a list")
+        seeded_board_words = [str(word).strip().upper() for word in board_words_payload]
+        if seeded_board_words and len(seeded_board_words) != 25:
+            raise ValueError("seed analysis board_words must contain exactly 25 items")
 
     seeded_history: list[ClueEvent | GuessEvent] = []
+    if not include_history:
+        return seeded_roster or None, seeded_board_words or None, None
+
     turns_payload = payload.get("turns", [])
     if turns_payload is not None and not isinstance(turns_payload, list):
         raise TypeError("seed analysis turns must be a list when present")
@@ -191,19 +236,33 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     roi_config = load_roi_config(args.roi_config)
-    seeded_roster, seeded_board_words, seeded_history = _load_seeded_runtime_inputs(args.seed_analysis_json)
-    backend_kwargs: dict[str, object] = {}
-    if args.ocr_backend == "paddle" and args.ocr_device is not None:
-        backend_kwargs["device"] = args.ocr_device
-    if args.ocr_backend == "easyocr" and args.ocr_device is not None:
-        normalized_device = str(args.ocr_device).lower()
-        backend_kwargs["gpu"] = normalized_device.startswith("gpu")
+    seeded_roster, seeded_board_words, seeded_history = _load_seeded_runtime_inputs(
+        args.seed_analysis_json,
+        include_history=args.seed_history_from_analysis and not args.seed_roster_only,
+        include_board_words=not args.seed_roster_only,
+    )
+    backend_kwargs = build_ocr_backend_kwargs(args.ocr_backend, args.ocr_device)
     ocr_backend = create_ocr_backend_with_preflight(args.ocr_backend, **backend_kwargs)
     progress_callback = None if args.quiet_progress else lambda message: print(message, file=sys.stderr)
+    checkpoint_path = None if args.checkpoint_json is None else Path(args.checkpoint_json)
+
+    def write_checkpoint(checkpoint: SmokeParseResult) -> None:
+        if checkpoint_path is None:
+            return
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint_path.write_text(
+            json.dumps(checkpoint.model_dump(mode="json"), indent=2),
+            encoding="utf-8",
+        )
+
     vod_source = VodSource(
         ffmpeg_path=args.ffmpeg_path,
         stream_quality=args.stream_quality,
         process_timeout_sec=args.process_timeout,
+        vod_cache_dir=args.vod_cache_dir,
+        cache_policy=args.cache_policy,
+        cache_max_age_sec=args.cache_max_age,
+        cache_max_bytes=args.cache_max_bytes,
     )
     result = smoke_parse_game_cycle(
         vod_source=vod_source,
@@ -220,7 +279,12 @@ def main(argv: list[str] | None = None) -> int:
         vod_id=args.vod_id,
         game_index=args.game_index,
         snapshot_dir=args.snapshot_dir,
+        debug_mode=args.debug_mode,
+        visible_log_mode=args.visible_log_mode,
+        parse_goal=args.parse_goal,
         progress_callback=progress_callback,
+        checkpoint_callback=write_checkpoint if checkpoint_path is not None else None,
+        checkpoint_interval_sec=args.checkpoint_interval,
         seeded_roster=seeded_roster,
         seeded_board_words=seeded_board_words,
         seeded_history=seeded_history,

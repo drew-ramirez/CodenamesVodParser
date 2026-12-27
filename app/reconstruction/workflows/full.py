@@ -29,7 +29,7 @@ from app.parsers.roster import parse_rosters
 from app.parsers.selectors.attribution import attribute_selectors_from_analysis
 from app.parsers.selectors.resolution import merge_selector_results_into_analysis, resolve_selector_fields_inplace
 from app.vision.detection.frame_detectors import parse_game_counters, parse_top_banner_text, setup_screen_visible
-from app.vision.ocr.backends import create_ocr_backend_with_preflight
+from app.vision.ocr.backends import build_ocr_backend_kwargs, create_ocr_backend_with_preflight
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,12 +78,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-selector-attribution", action="store_true")
     parser.add_argument("--process-timeout", type=float, default=180.0)
     return parser.parse_args()
-
-
-def _normalize_device_is_gpu(device: str | None) -> bool:
-    if device is None:
-        return False
-    return device.strip().lower().startswith("gpu")
 
 
 def _parse_time_offset(value: str) -> float:
@@ -928,7 +922,7 @@ def reconstruct_game_segment(
     enable_selector_attribution: bool = True,
 ) -> dict[str, Any]:
     roi_config = load_roi_config(roi_config_path)
-    backend_kwargs = {"gpu": _normalize_device_is_gpu(ocr_device)}
+    backend_kwargs = build_ocr_backend_kwargs(ocr_backend_name, ocr_device)
     ocr_backend = create_ocr_backend_with_preflight(ocr_backend_name, **backend_kwargs)
     vod_source = VodSource(
         ffmpeg_path=ffmpeg_path,

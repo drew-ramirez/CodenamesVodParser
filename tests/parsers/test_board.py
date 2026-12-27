@@ -4,6 +4,7 @@ import numpy as np
 
 from app.parsers.board import (
     board_dictionary,
+    crop_word_strip,
     estimate_board_cell_boxes,
     normalize_board_word,
     parse_board_words,
@@ -157,3 +158,18 @@ def test_parse_board_words_keeps_dictionary_correction_metadata() -> None:
     assert corrected_cell.word == "ANTARCTICA"
     assert corrected_cell.corrected_by_default_dictionary
     assert corrected_cell.dictionary_similarity > 0.0
+
+
+def test_crop_word_strip_handles_empty_grayscale_noncontiguous_wrong_dtype_and_tiny_inputs() -> None:
+    box = ImageBoundingBox(left=0, top=0, right=4, bottom=4)
+
+    assert crop_word_strip(np.zeros((0, 0, 3), dtype=np.uint8), box).size == 0
+    grayscale_strip = crop_word_strip(np.zeros((8, 8), dtype=np.uint8), box)
+    assert grayscale_strip.size > 0
+    assert grayscale_strip.flags.c_contiguous
+    float_strip = crop_word_strip(np.full((8, 8, 3), 512.0, dtype=np.float32), box)
+    assert float_strip.dtype == np.uint8
+    noncontiguous = np.zeros((12, 12, 3), dtype=np.uint8)[::2, ::2]
+    assert crop_word_strip(noncontiguous, box).flags.c_contiguous
+    tiny_strip = crop_word_strip(np.zeros((1, 1, 3), dtype=np.uint8), box)
+    assert tiny_strip.size > 0

@@ -3,7 +3,7 @@ from __future__ import annotations
 from app.parsers.gamelog import ClueEvent, GuessEvent
 from app.runtime.smoke.cycle.history_merge import _append_new_visible_events
 from app.runtime.smoke.cycle.visible_log import _commit_visible_log_events
-from app.runtime.smoke.runtime_models import SmokeRuntimeState
+from app.runtime.smoke.runtime_models import ActiveClueWindow, RecentlyClosedClue, SmokeRuntimeState
 
 from app.core.models import CardColor, TeamColor
 
@@ -176,6 +176,86 @@ def test_append_new_visible_events_keeps_stable_small_count_over_later_infinity_
     assert history[0].clue_count == "4"
 
 
+def test_append_new_visible_events_corrects_same_text_numeric_clue_count() -> None:
+    banner = _clue(
+        "BLUSH",
+        timestamp_sec=816.0,
+        confidence=0.97,
+        clue_count="6",
+        team_color=TeamColor.BLUE,
+        spymaster_name="rush",
+    )
+    visible_log = _clue(
+        "BLUSH",
+        timestamp_sec=822.0,
+        confidence=0.72,
+        clue_count="2",
+        team_color=TeamColor.BLUE,
+        spymaster_name="rush",
+    )
+
+    history, previous_visible, new_events = _append_new_visible_events([banner], [], [visible_log])
+
+    assert new_events == []
+    assert len(history) == 1
+    assert isinstance(history[0], ClueEvent)
+    assert history[0].clue_text == "BLUSH"
+    assert history[0].clue_count == "2"
+    assert history[0].timestamp_sec == 816.0
+
+
+def test_append_new_visible_events_does_not_downgrade_valid_count_to_one() -> None:
+    existing = _clue(
+        "THROW",
+        timestamp_sec=1094.0,
+        confidence=0.97,
+        clue_count="2",
+        team_color=TeamColor.BLUE,
+        spymaster_name="rush",
+    )
+    noisy_visible = _clue(
+        "THROW",
+        timestamp_sec=1100.0,
+        confidence=0.72,
+        clue_count="1",
+        team_color=TeamColor.BLUE,
+        spymaster_name="rush",
+    )
+
+    history, previous_visible, new_events = _append_new_visible_events([existing], [], [noisy_visible])
+
+    assert new_events == []
+    assert len(history) == 1
+    assert isinstance(history[0], ClueEvent)
+    assert history[0].clue_count == "2"
+
+
+def test_append_new_visible_events_does_not_increase_valid_numeric_count() -> None:
+    existing = _clue(
+        "RIFF",
+        timestamp_sec=1352.0,
+        confidence=0.97,
+        clue_count="2",
+        team_color=TeamColor.BLUE,
+        spymaster_name="rush",
+    )
+    noisy_visible = _clue(
+        "RIFF",
+        timestamp_sec=1354.0,
+        confidence=0.72,
+        clue_count="6",
+        team_color=TeamColor.BLUE,
+        spymaster_name="rush",
+    )
+
+    history, previous_visible, new_events = _append_new_visible_events([existing], [], [noisy_visible])
+
+    assert new_events == []
+    assert len(history) == 1
+    assert isinstance(history[0], ClueEvent)
+    assert history[0].clue_count == "2"
+
+
 def test_append_new_visible_events_prefers_non_neutral_duplicate_guess_color() -> None:
     neutral = GuessEvent(
         player_name="unknown",
@@ -202,6 +282,90 @@ def test_append_new_visible_events_prefers_non_neutral_duplicate_guess_color() -
     assert isinstance(history[0], GuessEvent)
     assert history[0].card_color == CardColor.BLUE
     assert history[0].player_name == "Drew"
+
+
+def test_append_new_visible_events_suppresses_conflicting_resolved_same_word_guess() -> None:
+    red_desk = GuessEvent(
+        player_name="Cherry",
+        word="DESK",
+        card_color=CardColor.RED,
+        timestamp_sec=680.0,
+        sequence_index=20,
+        confidence=0.88,
+    )
+    black_desk = GuessEvent(
+        player_name="unknown",
+        word="DESK",
+        card_color=CardColor.BLACK,
+        timestamp_sec=726.0,
+        sequence_index=20,
+        confidence=0.7,
+    )
+
+    history, previous_visible, _ = _append_new_visible_events([], [], [red_desk])
+    history, previous_visible, new_events = _append_new_visible_events(history, previous_visible, [black_desk])
+
+    assert new_events == []
+    desk_guesses = [event for event in history if isinstance(event, GuessEvent) and event.word == "DESK"]
+    assert desk_guesses == [red_desk]
+
+
+def test_append_new_visible_events_suppresses_neutral_after_resolved_same_word_guess() -> None:
+    blue_pitch = GuessEvent(
+        player_name="ty",
+        word="PITCH",
+        card_color=CardColor.BLUE,
+        timestamp_sec=1106.0,
+        sequence_index=8,
+        confidence=0.88,
+    )
+    neutral_pitch = GuessEvent(
+        player_name="unknown",
+        word="PITCH",
+        card_color=CardColor.NEUTRAL,
+        timestamp_sec=1130.0,
+        sequence_index=8,
+        confidence=0.7,
+    )
+
+    history, previous_visible, _ = _append_new_visible_events([], [], [blue_pitch])
+    history, previous_visible, new_events = _append_new_visible_events(history, previous_visible, [neutral_pitch])
+
+    assert new_events == []
+    pitch_guesses = [event for event in history if isinstance(event, GuessEvent) and event.word == "PITCH"]
+    assert pitch_guesses == [blue_pitch]
+
+
+def test_append_new_visible_events_suppresses_conflict_under_repeated_known_clue_context() -> None:
+    table = _clue("TABLE", timestamp_sec=666.0, clue_count="1")
+    red_desk = GuessEvent(
+        player_name="Cherry",
+        word="DESK",
+        card_color=CardColor.RED,
+        timestamp_sec=680.0,
+        sequence_index=20,
+        confidence=0.88,
+    )
+    black_desk = GuessEvent(
+        player_name="unknown",
+        word="DESK",
+        card_color=CardColor.BLACK,
+        timestamp_sec=726.0,
+        sequence_index=20,
+        confidence=0.7,
+    )
+    history = [table, red_desk]
+
+    history, previous_visible, new_events = _append_new_visible_events(
+        history,
+        [table, red_desk],
+        [table, black_desk],
+    )
+
+    assert new_events == []
+    desk_guesses = [event for event in history if isinstance(event, GuessEvent) and event.word == "DESK"]
+    assert desk_guesses == [red_desk]
+    assert previous_visible == [table, black_desk]
 
 
 def test_append_new_visible_events_allows_repeated_same_word_after_long_gap() -> None:
@@ -436,6 +600,60 @@ def test_commit_visible_log_events_allows_same_guess_under_new_clue_context() ->
     assert [type(event).__name__ for event in new_events] == ["GuessEvent"]
     assert isinstance(new_events[0], GuessEvent)
     assert new_events[0].word == "SIGN"
+
+
+def test_commit_visible_log_events_syncs_corrected_active_clue_count() -> None:
+    state = SmokeRuntimeState()
+    state.history = [
+        _clue(
+            "MOONWALK",
+            timestamp_sec=1232.0,
+            clue_count="6",
+            team_color=TeamColor.RED,
+            spymaster_name="arker",
+            confidence=0.97,
+        )
+    ]
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="MOONWALK",
+        clue_count="6",
+        team_color=TeamColor.RED,
+        first_seen_ts=1232.0,
+        last_seen_ts=1232.0,
+        confidence=0.97,
+        sources={"banner"},
+    )
+    state.recently_closed_clue = RecentlyClosedClue(
+        clue_text="MOONWALK",
+        clue_count="6",
+        team_color=TeamColor.RED,
+        closed_at_ts=1240.0,
+        confidence=0.97,
+        sources={"banner"},
+    )
+
+    new_events = _commit_visible_log_events(
+        state,
+        [
+            _clue(
+                "MOONWALK",
+                timestamp_sec=1244.0,
+                clue_count="2",
+                team_color=TeamColor.RED,
+                spymaster_name="arker",
+                confidence=0.68,
+            )
+        ],
+        timestamp_sec=1244.0,
+    )
+
+    assert new_events == []
+    assert isinstance(state.history[0], ClueEvent)
+    assert state.history[0].clue_count == "2"
+    assert state.active_clue_window is not None
+    assert state.active_clue_window.clue_count == "2"
+    assert state.recently_closed_clue is not None
+    assert state.recently_closed_clue.clue_count == "2"
 
 
 def test_new_clue_can_only_enter_history_via_pending_promotion() -> None:

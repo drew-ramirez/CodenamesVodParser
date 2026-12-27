@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
@@ -12,6 +11,7 @@ import numpy as np
 
 from app.core.models import BoardCell, BoardState, ImageBoundingBox
 from app.infra.roi_config import ROIConfig, crop_roi
+from app.vision.array_utils import normalize_image_array
 from app.vision.ocr.preprocessing import OCRBackend, detect_text_with_fallback, pick_best_detection, prepare_ocr_image
 
 BOARD_GRID_SIZE = 5
@@ -84,7 +84,15 @@ def crop_word_strip(
 ) -> np.ndarray:
     """Crop the darker text strip inside a single board cell."""
 
-    cell = board_frame[box.top : box.bottom, box.left : box.right]
+    board_frame = normalize_image_array(board_frame, allow_empty=True)
+    if board_frame.ndim < 2:
+        return np.empty((0, 0), dtype=np.uint8)
+    frame_height, frame_width = board_frame.shape[:2]
+    left_bound = max(0, min(frame_width, int(box.left)))
+    right_bound = max(left_bound, min(frame_width, int(box.right)))
+    top_bound = max(0, min(frame_height, int(box.top)))
+    bottom_bound = max(top_bound, min(frame_height, int(box.bottom)))
+    cell = board_frame[top_bound:bottom_bound, left_bound:right_bound]
     height, width = cell.shape[:2]
     if height <= 0 or width <= 0:
         return cell.copy()
@@ -92,15 +100,26 @@ def crop_word_strip(
     left = int(round(width * layout.word_strip_x))
     right = int(round(width * (layout.word_strip_x + layout.word_strip_width)))
 
-    search_top = int(round(height * layout.word_strip_y))
-    search_bottom = int(round(height * 0.92))
+    search_top = max(0, min(height, int(round(height * layout.word_strip_y))))
+    search_bottom = max(search_top, min(height, int(round(height * 0.92))))
     band_height = max(int(round(height * layout.word_strip_height)), 1)
+    band_height = min(band_height, max(1, height))
 
-    grayscale = cell.mean(axis=2) if cell.ndim == 3 else cell.astype(np.float32)
+    if cell.ndim == 3:
+        grayscale = cell.mean(axis=2)
+    elif cell.ndim == 2:
+        grayscale = cell.astype(np.float32)
+    else:
+        grayscale = cell[..., 0].astype(np.float32)
     if search_bottom - search_top <= band_height:
         top = max(min(search_top, height - band_height), 0)
     else:
-        row_darkness = 255.0 - grayscale[search_top:search_bottom].mean(axis=1)
+        search_band = np.ascontiguousarray(grayscale[search_top:search_bottom])
+        if search_band.size == 0:
+            top = 0
+            bottom = min(top + band_height, height)
+            return cell[top:bottom, 0:width].copy()
+        row_darkness = 255.0 - search_band.mean(axis=1)
         kernel = np.ones(band_height, dtype=np.float32) / float(band_height)
         scores = np.convolve(row_darkness, kernel, mode="valid")
         best_offset = int(np.argmax(scores)) if scores.size else 0
@@ -110,10 +129,11 @@ def crop_word_strip(
 
     inset_x = max(int(round((right - left) * 0.03)), 1)
     inset_y = max(int(round((bottom - top) * 0.06)), 1)
-    return cell[
+    strip = cell[
         max(top + inset_y, 0) : max(bottom - inset_y, top + inset_y + 1),
         max(left + inset_x, 0) : max(right - inset_x, left + inset_x + 1),
     ].copy()
+    return strip if strip.size else cell.copy()
 
 
 def parse_board_words(
@@ -263,7 +283,7 @@ def snap_word_to_board(
     for word in board_state.words:
         if not word:
             continue
-        similarity = SequenceMatcher(a=normalized, b=word).ratio()
+        similarity = _string_similarity(normalized, word)
         if similarity > best_similarity:
             best_similarity = similarity
             best_word = word
@@ -306,7 +326,7 @@ def _refine_board_word_from_default_dictionary(word: str) -> BoardWordRefinement
     best_similarity = 0.0
     second_best = 0.0
     for candidate in dictionary:
-        similarity = SequenceMatcher(a=normalized, b=candidate).ratio()
+        similarity = _string_similarity(normalized, candidate)
         if similarity > best_similarity:
             second_best = best_similarity
             best_similarity = similarity
@@ -345,3 +365,18 @@ def _refine_board_word_from_default_dictionary(word: str) -> BoardWordRefinement
         runner_up_gap=max(margin, 0.0),
         corrected_by_default_dictionary=False,
     )
+
+
+def _string_similarity(left: str, right: str) -> float:
+    if left == right:
+        return 1.0
+    if not left or not right:
+        return 0.0
+    if len(left) == 1 or len(right) == 1:
+        return 1.0 if left == right else 0.0
+    left_bigrams = {left[index : index + 2] for index in range(len(left) - 1)}
+    right_bigrams = {right[index : index + 2] for index in range(len(right) - 1)}
+    if not left_bigrams or not right_bigrams:
+        return 0.0
+    overlap = len(left_bigrams & right_bigrams)
+    return (2.0 * overlap) / (len(left_bigrams) + len(right_bigrams))

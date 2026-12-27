@@ -7,9 +7,9 @@ name = "codenames-vod-parser"
 version = "0.1.0"
 description = "Parse Twitch archive VODs for Codenames Online matches."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.14"
 dependencies = [
-    "numpy>=1.26,<3.0",
+    "numpy>=1.26,<2.0",
     "pillow>=10.0,<12.0",
     "pydantic>=2.7,<3.0",
     "pydantic-settings>=2.2,<3.0",
@@ -25,6 +25,9 @@ dev = [
 ]
 easyocr = [
     "easyocr>=1.7,<2.0",
+    "opencv-python-headless>=4.10,<4.11",
+    "scikit-image>=0.24,<0.25",
+    "scipy>=1.13,<1.14",
 ]
 paddle = [
     "paddleocr>=3.3,<4.0",

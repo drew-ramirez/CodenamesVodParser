@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass
 
-import cv2
 import numpy as np
 from PIL import Image
 
 from app.core.models import CardColor
 from app.infra.roi_config import ROIConfig, crop_roi
+from app.vision.array_utils import normalize_image_array
 from app.vision.ocr.preprocessing import (
     OCRAttemptResult,
     OCRBackend,
@@ -234,16 +235,17 @@ def _counter_observation_from_attempt(
     normalized_value = None if detection is None else _normalize_counter_value(detection.text)
     confidence = 0.0 if detection is None else float(detection.confidence)
 
-    heuristic_digit, heuristic_confidence = _estimate_counter_digit(counter_frame)
-    if heuristic_digit is not None and (
-        normalized_value is None
-        or confidence < 0.96
-        or (normalized_value in {0, 1} and heuristic_digit not in {0, 1})
-    ):
-        normalized_value = heuristic_digit
-        confidence = max(confidence, heuristic_confidence)
-        if not raw_text:
-            raw_text = str(heuristic_digit)
+    if _should_apply_counter_shape_fallback(attempt, normalized_value, confidence):
+        heuristic_digit, heuristic_confidence = _estimate_counter_digit(counter_frame)
+        if heuristic_digit is not None and (
+            normalized_value is None
+            or confidence < 0.96
+            or (normalized_value in {0, 1} and heuristic_digit not in {0, 1})
+        ):
+            normalized_value = heuristic_digit
+            confidence = max(confidence, heuristic_confidence)
+            if not raw_text:
+                raw_text = str(heuristic_digit)
 
     return CounterObservation(
         value=normalized_value,
@@ -252,6 +254,17 @@ def _counter_observation_from_attempt(
         variant_name=attempt.variant_label,
         score=attempt.score,
     )
+
+
+def _should_apply_counter_shape_fallback(
+    attempt: OCRAttemptResult,
+    normalized_value: int | None,
+    confidence: float,
+) -> bool:
+    hint = (attempt.hint or "").casefold()
+    if "left_counter" not in hint:
+        return False
+    return normalized_value is None or confidence < 0.96 or normalized_value in {0, 1}
 
 
 def _normalize_counter_value(text: str) -> int | None:
@@ -269,7 +282,8 @@ def _normalize_counter_value(text: str) -> int | None:
 
 
 def _estimate_counter_digit(counter_frame: np.ndarray) -> tuple[int | None, float]:
-    if counter_frame.size == 0:
+    counter_frame = normalize_image_array(counter_frame, allow_empty=True)
+    if counter_frame.size == 0 or counter_frame.ndim < 2:
         return None, 0.0
 
     grayscale = counter_frame.mean(axis=2) if counter_frame.ndim == 3 else counter_frame.astype(np.float32)
@@ -331,25 +345,57 @@ def _estimate_counter_digit_for_threshold(
 
 
 def _count_mask_holes(mask: np.ndarray) -> tuple[int, list[tuple[float, float]]]:
+    mask = np.ascontiguousarray(mask.astype(bool, copy=False))
     height, width = mask.shape
-    inverse_mask = (~mask).astype(np.uint8)
+    inverse_mask = ~mask
+    visited = np.zeros((height, width), dtype=bool)
+
+    def flood_fill(start_y: int, start_x: int) -> list[tuple[int, int]]:
+        if visited[start_y, start_x] or not inverse_mask[start_y, start_x]:
+            return []
+        stack = [(start_y, start_x)]
+        visited[start_y, start_x] = True
+        points: list[tuple[int, int]] = []
+        while stack:
+            current_y, current_x = stack.pop()
+            points.append((current_y, current_x))
+            for next_y, next_x in (
+                (current_y - 1, current_x),
+                (current_y + 1, current_x),
+                (current_y, current_x - 1),
+                (current_y, current_x + 1),
+            ):
+                if next_y < 0 or next_y >= height or next_x < 0 or next_x >= width:
+                    continue
+                if visited[next_y, next_x] or not inverse_mask[next_y, next_x]:
+                    continue
+                visited[next_y, next_x] = True
+                stack.append((next_y, next_x))
+        return points
+
+    for x in builtins.range(width):
+        flood_fill(0, x)
+        flood_fill(height - 1, x)
+    for y in builtins.range(height):
+        flood_fill(y, 0)
+        flood_fill(y, width - 1)
+
     hole_centers: list[tuple[float, float]] = []
     hole_count = 0
-    label_count, _, stats, centroids = cv2.connectedComponentsWithStats(inverse_mask, connectivity=4)
-
-    label_index = 1
-    while label_index < int(label_count):
-        left, top, component_width, component_height, area = (int(value) for value in stats[label_index])
-        touches_border = (
-            left == 0
-            or top == 0
-            or (left + component_width) >= width
-            or (top + component_height) >= height
-        )
-        if not touches_border and area >= 10:
+    for y in builtins.range(1, max(1, height - 1)):
+        for x in builtins.range(1, max(1, width - 1)):
+            points = flood_fill(y, x)
+            if len(points) < 10:
+                continue
+            area = len(points)
             hole_count += 1
-            center_x, center_y = centroids[label_index]
-            hole_centers.append((float(center_y), float(center_x)))
-        label_index += 1
+            hole_centers.append(
+                (
+                    float(sum(point[0] for point in points) / area),
+                    float(sum(point[1] for point in points) / area),
+                )
+            )
+            if hole_count >= 2:
+                return hole_count, hole_centers
 
     return hole_count, hole_centers

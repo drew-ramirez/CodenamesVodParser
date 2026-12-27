@@ -116,8 +116,82 @@ def test_detect_board_reveal_guess_events_requires_consecutive_confirmations() -
     assert len(second_events) == 1
     assert second_events[0].word == "SUIT"
     assert second_events[0].card_color is CardColor.RED
+    assert second_events[0].confidence > 0.9
     assert second_reveals == {(0, 0): CardColor.RED}
     assert second_pending == {}
+
+
+def test_neutral_board_reveal_guess_events_require_extra_confirmation() -> None:
+    roi_config = _make_test_roi_config()
+    board_state = _make_board_state()
+    baseline_frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    reveal_frame = baseline_frame.copy()
+    reveal_frame[10:60, 10:60] = (160, 160, 160)
+    baseline = _capture_board_reveal_baseline(baseline_frame, roi_config, board_state)
+    reveals = {(0, 0): None}
+    pending = {}
+
+    for timestamp_sec in (2.0, 2.5):
+        events, reveals, pending = _detect_board_reveal_guess_events(
+            reveal_frame,
+            roi_config=roi_config,
+            board_state=board_state,
+            baseline=baseline,
+            previous_reveals=reveals,
+            pending_reveals=pending,
+            history=_make_clue_history(),
+            timestamp_sec=timestamp_sec,
+            allow_board_reveal_scan=True,
+        )
+        assert events == []
+        assert reveals == {(0, 0): None}
+
+    third_events, third_reveals, third_pending = _detect_board_reveal_guess_events(
+        reveal_frame,
+        roi_config=roi_config,
+        board_state=board_state,
+        baseline=baseline,
+        previous_reveals=reveals,
+        pending_reveals=pending,
+        history=_make_clue_history(),
+        timestamp_sec=3.0,
+        allow_board_reveal_scan=True,
+    )
+
+    assert len(third_events) == 1
+    assert third_events[0].word == "SUIT"
+    assert third_events[0].card_color is CardColor.NEUTRAL
+    assert third_events[0].confidence >= 0.7
+    assert third_reveals == {(0, 0): CardColor.NEUTRAL}
+    assert third_pending == {}
+
+
+def test_weak_neutral_board_reveal_guess_events_stay_pending() -> None:
+    roi_config = _make_test_roi_config()
+    board_state = _make_board_state()
+    baseline_frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    reveal_frame = baseline_frame.copy()
+    reveal_frame[10:60, 10:60] = (80, 110, 80)
+    baseline = _capture_board_reveal_baseline(baseline_frame, roi_config, board_state)
+    reveals = {(0, 0): None}
+    pending = {}
+
+    for timestamp_sec in (2.0, 2.5, 3.0):
+        events, reveals, pending = _detect_board_reveal_guess_events(
+            reveal_frame,
+            roi_config=roi_config,
+            board_state=board_state,
+            baseline=baseline,
+            previous_reveals=reveals,
+            pending_reveals=pending,
+            history=_make_clue_history(),
+            timestamp_sec=timestamp_sec,
+            allow_board_reveal_scan=True,
+        )
+
+    assert events == []
+    assert reveals == {(0, 0): None}
+    assert pending == {(0, 0): (CardColor.NEUTRAL, 3)}
 
 
 def test_detect_board_reveal_guess_events_clears_pending_when_scan_is_disallowed() -> None:
@@ -185,6 +259,19 @@ def test_detect_revealed_card_color_prefers_dark_saturated_team_color_over_black
     assert detected is CardColor.RED
 
 
+def test_detect_revealed_card_color_accepts_muted_high_delta_blue() -> None:
+    baseline_sample = np.full((20, 20, 3), (176, 211, 250), dtype=np.uint8)
+    muted_blue_sample = np.full((20, 20, 3), (147, 122, 98), dtype=np.uint8)
+    baseline_stats = (
+        baseline_sample.reshape(-1, 3).mean(axis=0).astype(np.float32),
+        np.array([15.0, 75.0, 250.0], dtype=np.float32),
+    )
+
+    detected = _detect_revealed_card_color(muted_blue_sample, baseline_stats)
+
+    assert detected is CardColor.BLUE
+
+
 def test_sync_board_reveals_from_history_marks_logged_guesses_as_already_revealed() -> None:
     board_state = _make_board_state()
     reveals, pending = _sync_board_reveals_from_history(
@@ -205,3 +292,96 @@ def test_sync_board_reveals_from_history_marks_logged_guesses_as_already_reveale
 
     assert reveals == {(0, 0): CardColor.RED}
     assert pending == {}
+
+
+def test_sync_board_reveals_from_history_preserves_pending_color_for_logged_neutral() -> None:
+    board_state = _make_board_state()
+    reveals, pending = _sync_board_reveals_from_history(
+        previous_reveals={(0, 0): None},
+        pending_reveals={(0, 0): (CardColor.BLUE, 1)},
+        board_state=board_state,
+        history=[
+            GuessEvent(
+                player_name="unknown",
+                word="SUIT",
+                card_color=CardColor.NEUTRAL,
+                timestamp_sec=2.0,
+                sequence_index=0,
+                confidence=0.7,
+            )
+        ],
+    )
+
+    assert reveals == {(0, 0): CardColor.NEUTRAL}
+    assert pending == {(0, 0): (CardColor.BLUE, 1)}
+
+
+def test_detect_board_reveal_guess_events_can_upgrade_logged_neutral_to_team_color() -> None:
+    roi_config = _make_test_roi_config()
+    board_state = _make_board_state()
+    baseline_frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    reveal_frame = baseline_frame.copy()
+    reveal_frame[10:60, 10:60] = (255, 0, 0)
+    baseline = _capture_board_reveal_baseline(baseline_frame, roi_config, board_state)
+
+    events, reveals, pending = _detect_board_reveal_guess_events(
+        reveal_frame,
+        roi_config=roi_config,
+        board_state=board_state,
+        baseline=baseline,
+        previous_reveals={(0, 0): CardColor.NEUTRAL},
+        pending_reveals={},
+        history=_make_clue_history(),
+        timestamp_sec=3.0,
+        allow_board_reveal_scan=True,
+        minimum_confirmations=1,
+    )
+
+    assert len(events) == 1
+    assert events[0].word == "SUIT"
+    assert events[0].card_color is CardColor.BLUE
+    assert reveals == {(0, 0): CardColor.BLUE}
+    assert pending == {}
+
+
+def test_logged_neutral_board_reveal_upgrade_requires_repeated_team_color_evidence() -> None:
+    roi_config = _make_test_roi_config()
+    board_state = _make_board_state()
+    baseline_frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    reveal_frame = baseline_frame.copy()
+    reveal_frame[10:60, 10:60] = (255, 0, 0)
+    baseline = _capture_board_reveal_baseline(baseline_frame, roi_config, board_state)
+
+    first_events, first_reveals, first_pending = _detect_board_reveal_guess_events(
+        reveal_frame,
+        roi_config=roi_config,
+        board_state=board_state,
+        baseline=baseline,
+        previous_reveals={(0, 0): CardColor.NEUTRAL},
+        pending_reveals={},
+        history=_make_clue_history(),
+        timestamp_sec=3.0,
+        allow_board_reveal_scan=True,
+    )
+
+    assert first_events == []
+    assert first_reveals == {(0, 0): CardColor.NEUTRAL}
+    assert first_pending == {(0, 0): (CardColor.BLUE, 1)}
+
+    second_events, second_reveals, second_pending = _detect_board_reveal_guess_events(
+        reveal_frame,
+        roi_config=roi_config,
+        board_state=board_state,
+        baseline=baseline,
+        previous_reveals=first_reveals,
+        pending_reveals=first_pending,
+        history=_make_clue_history(),
+        timestamp_sec=3.5,
+        allow_board_reveal_scan=True,
+    )
+
+    assert len(second_events) == 1
+    assert second_events[0].word == "SUIT"
+    assert second_events[0].card_color is CardColor.BLUE
+    assert second_reveals == {(0, 0): CardColor.BLUE}
+    assert second_pending == {}

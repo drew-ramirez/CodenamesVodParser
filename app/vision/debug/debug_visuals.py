@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw
 from app.core.models import ImageBoundingBox, OCRDetection
 from app.infra.roi_config import ROIConfig, crop_roi, render_roi_map
 from app.parsers.board import crop_word_strip, estimate_board_cell_boxes
+from app.vision.array_utils import normalize_image_array
 from app.vision.ocr.preprocessing import OCRBackend, collapse_whitespace, prepare_ocr_image
 
 
@@ -52,7 +53,7 @@ def save_roi_probe(
     overlay_path = output_dir / f"smoke-roi-overlay-{timestamp_sec:010.3f}.png"
     crop_paths: dict[str, str] = {}
 
-    full_frame = Image.fromarray(frame[:, :, ::-1])
+    full_frame = Image.fromarray(_bgr_to_rgb(frame))
     draw = ImageDraw.Draw(full_frame)
     roi_map = render_roi_map(
         roi_config,
@@ -96,7 +97,7 @@ def save_annotated_log_event_snapshot(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"smoke-log-{timestamp_sec:010.3f}.png"
-    full_frame = Image.fromarray(frame[:, :, ::-1])
+    full_frame = Image.fromarray(_bgr_to_rgb(frame))
     draw = ImageDraw.Draw(full_frame)
     roi_map = render_roi_map(
         roi_config,
@@ -134,7 +135,7 @@ def _save_board_probe(
     crop_paths: dict[str, str],
 ) -> None:
     board_frame = crop_roi(frame, roi_config.require("board_region"))
-    board_image = Image.fromarray(board_frame[:, :, ::-1])
+    board_image = Image.fromarray(_bgr_to_rgb(board_frame))
     draw = ImageDraw.Draw(board_image)
     boxes = estimate_board_cell_boxes(board_frame)
     for box in boxes:
@@ -172,7 +173,7 @@ def _profile_for_region(region_name: str) -> tuple[str, str]:
 
 
 def _annotate_crop(image: np.ndarray, detections: list[OCRDetection]) -> Image.Image:
-    pil_image = Image.fromarray(image[:, :, ::-1])
+    pil_image = Image.fromarray(_bgr_to_rgb(image))
     draw = ImageDraw.Draw(pil_image)
     for detection in detections:
         _draw_box(draw, detection.box, outline="#00FF66", label=collapse_whitespace(detection.text))
@@ -208,6 +209,13 @@ def _map_detections_to_frame(
             )
         )
     return mapped
+
+
+def _bgr_to_rgb(image: np.ndarray) -> np.ndarray:
+    normalized = normalize_image_array(image)
+    if normalized.ndim == 3 and normalized.shape[2] == 3:
+        return np.ascontiguousarray(normalized[:, :, ::-1])
+    return normalized
 
 
 def _draw_box(

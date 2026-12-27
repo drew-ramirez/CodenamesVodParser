@@ -62,6 +62,10 @@ def _append_new_visible_events(
             existing = history_updated[replacement_index]
             if isinstance(existing, GuessEvent) and _guess_event_preferred(event, existing):
                 history_updated[replacement_index] = _merge_guess_event(existing, event)
+    suppress_conflicting_resolved_guesses = (
+        not any(isinstance(event, ClueEvent) for event in current_visible)
+        or _visible_slice_repeats_known_clue_context(history_updated, current_visible)
+    )
     new_slice = current_visible[overlap:]
     for index, event in enumerate(new_slice):
         if isinstance(event, ClueEvent):
@@ -84,6 +88,11 @@ def _append_new_visible_events(
                 existing = history_updated[replacement_index]
                 if isinstance(existing, GuessEvent) and _guess_event_preferred(event, existing):
                     history_updated[replacement_index] = _merge_guess_event(existing, event)
+                continue
+            if (
+                suppress_conflicting_resolved_guesses
+                and _find_resolved_guess_conflict_index_anywhere(history_updated, event) is not None
+            ):
                 continue
         history_updated.append(event)
         new_events.append(event)
@@ -284,10 +293,29 @@ def _merge_stale_visible_turn_residue(
             if isinstance(existing, GuessEvent) and _guess_event_preferred(event, existing):
                 history_updated[replacement_index] = _merge_guess_event(existing, event)
             continue
+        if _find_resolved_guess_conflict_index_anywhere(history_updated, event) is not None:
+            continue
         history_updated.insert(insertion_index, event)
         new_events.append(event)
         insertion_index += 1
     return history_updated, list(current_visible), new_events
+
+
+def _visible_slice_repeats_known_clue_context(
+    history: list[ClueEvent | GuessEvent],
+    current_visible: list[ClueEvent | GuessEvent],
+) -> bool:
+    leading_event = current_visible[0]
+    if not isinstance(leading_event, ClueEvent):
+        return False
+    return (
+        _find_matching_visible_clue_index(
+            history,
+            leading_event,
+            has_following_visible_guesses=any(isinstance(event, GuessEvent) for event in current_visible[1:]),
+        )
+        is not None
+    )
 
 
 def _is_fully_historical_visible_slice(
@@ -420,6 +448,27 @@ def _find_matching_guess_index_anywhere(
     return None
 
 
+def _find_resolved_guess_conflict_index_anywhere(
+    history: list[ClueEvent | GuessEvent],
+    candidate: GuessEvent,
+    *,
+    max_age_sec: float = 1200.0,
+) -> int | None:
+    for index in range(len(history) - 1, -1, -1):
+        event = history[index]
+        if not isinstance(event, GuessEvent):
+            continue
+        if candidate.timestamp_sec - event.timestamp_sec > max_age_sec:
+            break
+        if event.word != candidate.word:
+            continue
+        if event.card_color == candidate.card_color:
+            return None
+        if event.card_color is CardColor.NEUTRAL and candidate.card_color is not CardColor.NEUTRAL:
+            return None
+        return index
+
+
 def _guess_events_equivalent(previous: GuessEvent, current: GuessEvent) -> bool:
     if previous.word != current.word or previous.card_color != current.card_color:
         return False
@@ -499,6 +548,8 @@ def _merge_guess_event(existing: GuessEvent, candidate: GuessEvent) -> GuessEven
 def _clue_event_preferred(candidate: ClueEvent, existing: ClueEvent) -> bool:
     if existing.spymaster_name == "unknown" and candidate.spymaster_name != "unknown":
         return True
+    if _should_prefer_candidate_clue_count(existing, candidate):
+        return True
     if _clue_count_quality(candidate.clue_count) > _clue_count_quality(existing.clue_count):
         return True
     if len(candidate.clue_text) > len(existing.clue_text) and candidate.confidence >= existing.confidence - 0.05:
@@ -530,6 +581,8 @@ def _merge_clue_event(existing: ClueEvent, candidate: ClueEvent) -> ClueEvent:
             chosen_count = candidate.clue_count
     elif candidate_count_quality == existing_count_quality:
         if existing_count_quality <= 1:
+            chosen_count = candidate.clue_count
+        elif _should_prefer_candidate_clue_count(existing, candidate):
             chosen_count = candidate.clue_count
         elif (
             candidate.clue_count != existing.clue_count
@@ -575,8 +628,24 @@ def _should_prefer_candidate_clue_count(existing: ClueEvent, candidate: ClueEven
     candidate_text = candidate.clue_text.upper()
     if not existing_text or not candidate_text:
         return False
+    existing_count = str(existing.clue_count or "").casefold()
+    candidate_count = str(candidate.clue_count or "").casefold()
+    if existing_count == candidate_count:
+        return False
+    if (
+        existing.team_color == candidate.team_color
+        and existing_text == candidate_text
+        and existing_count.isdigit()
+        and candidate_count.isdigit()
+        and int(candidate_count) > 1
+        and int(candidate_count) < int(existing_count)
+        and candidate.timestamp_sec >= existing.timestamp_sec
+        and candidate.timestamp_sec - existing.timestamp_sec <= 240.0
+        and candidate.confidence >= 0.55
+    ):
+        return True
     if existing_text == candidate_text:
-        return True
+        return candidate.confidence > existing.confidence + 0.12
     if existing_text in candidate_text or candidate_text in existing_text:
-        return True
-    return SequenceMatcher(a=existing_text, b=candidate_text).ratio() >= 0.9
+        return candidate.confidence > existing.confidence + 0.12
+    return SequenceMatcher(a=existing_text, b=candidate_text).ratio() >= 0.9 and candidate.confidence > existing.confidence + 0.12

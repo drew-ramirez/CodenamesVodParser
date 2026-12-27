@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 from app.core.models import ImageBoundingBox, OCRDetection
+from app.vision.array_utils import normalize_image_array
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _ALNUM_RE = re.compile(r"[A-Z0-9_]+")
@@ -154,6 +155,7 @@ def prepare_ocr_image(
 ) -> np.ndarray:
     """Apply lightweight profile-specific preprocessing before OCR."""
 
+    image = normalize_image_array(image, allow_empty=True)
     if image.size == 0:
         return image
 
@@ -168,6 +170,7 @@ def generate_ocr_variants(
 ) -> list[OCRVariantSpec]:
     """Generate OCR variants tuned for the requested task profile."""
 
+    image = normalize_image_array(image, allow_empty=True)
     if image.size == 0:
         return []
 
@@ -233,7 +236,13 @@ def detect_text_across_variants(
     best_label = "raw"
     scores: list[tuple[str, float]] = []
 
-    for variant in ordered_variants:
+    initial_variants, fallback_variants = _split_adaptive_variants(
+        ordered_variants,
+        task_profile,
+        ocr_backend=ocr_backend,
+    )
+
+    for variant in initial_variants:
         detections = list(ocr_backend.detect_text(variant.image, hint=variant.hint))
         if not detections:
             scores.append((variant.label, float("-inf")))
@@ -253,6 +262,28 @@ def detect_text_across_variants(
             best_detections = detections
             best_score = score
             best_label = variant.label
+
+    if fallback_variants and best_score < _adaptive_variant_acceptance_score(task_profile):
+        for variant in fallback_variants:
+            detections = list(ocr_backend.detect_text(variant.image, hint=variant.hint))
+            if not detections:
+                scores.append((variant.label, float("-inf")))
+                continue
+            if (
+                variant.source_shape[:2] != raw_image.shape[:2]
+                and _detections_need_rescale(detections, target_shape=raw_image.shape)
+            ):
+                detections = _map_detections_to_raw_shape(
+                    detections,
+                    source_shape=variant.source_shape,
+                    target_shape=raw_image.shape,
+                )
+            score = score_ocr_attempt(detections, raw_image, hint=hint, task_profile=task_profile)
+            scores.append((variant.label, score))
+            if score > best_score:
+                best_detections = detections
+                best_score = score
+                best_label = variant.label
 
     return OCRAttemptResult(
         detections=best_detections,
@@ -409,6 +440,50 @@ def _order_variants_for_backend(
     return sorted(variants, key=lambda variant: (variant.label == "raw", variant.label))
 
 
+def _split_adaptive_variants(
+    variants: Sequence[OCRVariantSpec],
+    task_profile: OCRTaskProfile,
+    *,
+    ocr_backend: OCRBackend,
+) -> tuple[list[OCRVariantSpec], list[OCRVariantSpec]]:
+    if not _backend_supports_adaptive_variant_short_circuit(ocr_backend):
+        return list(variants), []
+
+    initial_labels: set[str]
+    if task_profile.task_kind == "counter":
+        initial_labels = {"grayscale_upscale", "adaptive_threshold"}
+    elif task_profile.task_kind == "banner":
+        initial_labels = {"grayscale_upscale", "sharpened_grayscale"}
+    else:
+        return list(variants), []
+
+    initial = [variant for variant in variants if variant.label in initial_labels]
+    if not initial:
+        return list(variants), []
+    fallback = [variant for variant in variants if variant.label not in initial_labels]
+    return initial, fallback
+
+
+def _backend_supports_adaptive_variant_short_circuit(ocr_backend: OCRBackend) -> bool:
+    backend = ocr_backend
+    seen_ids: set[int] = set()
+    while backend is not None and id(backend) not in seen_ids:
+        seen_ids.add(id(backend))
+        backend_name = type(backend).__name__.casefold()
+        if "easyocr" in backend_name:
+            return True
+        backend = getattr(backend, "_backend", None)
+    return False
+
+
+def _adaptive_variant_acceptance_score(task_profile: OCRTaskProfile) -> float:
+    if task_profile.task_kind == "counter":
+        return 3.0
+    if task_profile.task_kind == "banner":
+        return 3.2
+    return float("inf")
+
+
 def _profile_scale(profile: OCRPreprocessProfile) -> int:
     return {
         "generic": 2,
@@ -421,8 +496,9 @@ def _profile_scale(profile: OCRPreprocessProfile) -> int:
 
 
 def _to_grayscale_pil(image: np.ndarray) -> Image.Image:
+    image = normalize_image_array(image)
     if image.ndim == 3 and image.shape[2] >= 3:
-        return Image.fromarray(image[:, :, ::-1]).convert("L")
+        return Image.fromarray(np.ascontiguousarray(image[:, :, ::-1])).convert("L")
     return Image.fromarray(image).convert("L")
 
 

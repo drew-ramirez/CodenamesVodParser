@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from app.vision.ocr.preprocessing import detect_text_across_variants, detect_text_with_fallback, prepare_ocr_image
+from app.vision.ocr.preprocessing import (
+    OCRVariantSpec,
+    detect_text_across_variants,
+    detect_text_with_fallback,
+    prepare_ocr_image,
+)
 from app.core.models import ImageBoundingBox, OCRDetection
 
 
@@ -107,6 +112,79 @@ def test_detect_text_across_variants_prefers_task_plausibility_over_fragment_noi
     assert attempt.variant_label != "raw"
     assert attempt.detections[0].text == "2"
     assert attempt.detections[0].box.right <= raw.shape[1]
+
+
+class EasyOCRLabelRecordingBackend:
+    def __init__(self, results: dict[int, list[OCRDetection]]) -> None:
+        self.results = results
+        self.seen_markers: list[int] = []
+
+    def detect_text(self, image: np.ndarray, *, hint: str | None = None) -> list[OCRDetection]:
+        del hint
+        marker = int(image[0, 0, 0])
+        self.seen_markers.append(marker)
+        return self.results.get(marker, [])
+
+
+def _marked_variant(label: str, marker: int) -> OCRVariantSpec:
+    image = np.full((10, 10, 3), marker, dtype=np.uint8)
+    return OCRVariantSpec(label=label, image=image, source_shape=image.shape, hint="left_counter")
+
+
+def test_detect_text_across_variants_accepts_strong_counter_initial_variant() -> None:
+    backend = EasyOCRLabelRecordingBackend(
+        {
+            1: [
+                OCRDetection(
+                    text="2",
+                    confidence=0.95,
+                    box=ImageBoundingBox(left=7, top=1, right=10, bottom=9),
+                )
+            ]
+        }
+    )
+    raw = np.zeros((10, 10, 3), dtype=np.uint8)
+    variants = [
+        _marked_variant("grayscale_upscale", 1),
+        _marked_variant("raw", 2),
+        _marked_variant("bright_text_mask", 3),
+    ]
+
+    attempt = detect_text_across_variants(backend, raw, variants=variants, hint="left_counter")
+
+    assert attempt.detections[0].text == "2"
+    assert backend.seen_markers == [1]
+
+
+def test_detect_text_across_variants_falls_back_when_counter_initial_variant_is_weak() -> None:
+    backend = EasyOCRLabelRecordingBackend(
+        {
+            1: [
+                OCRDetection(
+                    text="NOISE",
+                    confidence=0.9,
+                    box=ImageBoundingBox(left=1, top=1, right=5, bottom=9),
+                )
+            ],
+            2: [
+                OCRDetection(
+                    text="3",
+                    confidence=0.96,
+                    box=ImageBoundingBox(left=7, top=1, right=10, bottom=9),
+                )
+            ],
+        }
+    )
+    raw = np.zeros((10, 10, 3), dtype=np.uint8)
+    variants = [
+        _marked_variant("grayscale_upscale", 1),
+        _marked_variant("raw", 2),
+    ]
+
+    attempt = detect_text_across_variants(backend, raw, variants=variants, hint="left_counter")
+
+    assert attempt.detections[0].text == "3"
+    assert backend.seen_markers == [1, 2]
 
 
 def test_prepare_ocr_image_supports_legacy_profile_names() -> None:

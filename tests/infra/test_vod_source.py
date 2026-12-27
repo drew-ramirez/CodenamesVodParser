@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import io
+import shutil
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from app.infra.vod_source import VodSource, VodSourceError
+from app.infra.vod_source import CachedVodSectionStore, VodSource, VodSourceError
 
 
 def _jpeg_bytes(color: tuple[int, int, int]) -> bytes:
@@ -358,3 +359,114 @@ def test_export_frame_requires_seekable_input_source() -> None:
 
     with pytest.raises(VodSourceError, match="seekable input source"):
         source.export_frame("https://twitch.tv/videos/4", 1.0, "build/test-temp/frame.png")
+
+
+def test_iter_window_frames_uses_cached_section_with_section_relative_seek() -> None:
+    cache_dir = Path("build/test-temp/vod-cache-hit")
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    store = CachedVodSectionStore(cache_dir)
+    partial_path, media_path, manifest_path, cache_key = store.paths_for_write(
+        vod_url="https://twitch.tv/videos/5",
+        quality="best",
+        start_sec=10.0,
+        duration_sec=2.0,
+        padding_sec=0.0,
+    )
+    partial_path.write_bytes(b"cached-section")
+    store.commit_write(
+        partial_path=partial_path,
+        media_path=media_path,
+        manifest_path=manifest_path,
+        cache_key=cache_key,
+        vod_url="https://twitch.tv/videos/5",
+        quality="best",
+        start_sec=10.0,
+        duration_sec=2.0,
+        padding_sec=0.0,
+    )
+    frames_blob = _jpeg_bytes((255, 0, 0))
+    processes: list[FakeProcess] = []
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        process = FakeProcess(command, frames_blob)
+        process.stdin = None  # type: ignore[assignment]
+        processes.append(process)
+        return process
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        vod_cache_dir=cache_dir,
+        cache_policy="read",
+        popen_factory=popen_factory,
+    )
+
+    frames = list(source.iter_window_frames("https://twitch.tv/videos/5", 10.0, 2.0, 1.0))
+
+    assert len(frames) == 1
+    assert frames[0].timestamp_sec == pytest.approx(10.0)
+    ss_index = processes[0].command.index("-ss")
+    assert processes[0].command[ss_index : ss_index + 4] == ["-ss", "0.000", "-i", str(media_path)]
+
+
+def test_cached_section_store_discards_orphan_partial() -> None:
+    cache_dir = Path("build/test-temp/vod-cache-partial")
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    store = CachedVodSectionStore(cache_dir)
+    partial_path, _, _, _ = store.paths_for_write(
+        vod_url="https://twitch.tv/videos/6",
+        quality="best",
+        start_sec=10.0,
+        duration_sec=2.0,
+        padding_sec=0.0,
+    )
+    partial_path.write_bytes(b"incomplete")
+
+    assert store.lookup(
+        vod_url="https://twitch.tv/videos/6",
+        quality="best",
+        start_sec=10.0,
+        duration_sec=2.0,
+        padding_sec=0.0,
+    ) is None
+    assert not partial_path.exists()
+
+
+def test_iter_window_frames_writes_cache_section_then_decodes_it() -> None:
+    cache_dir = Path("build/test-temp/vod-cache-write")
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    frames_blob = _jpeg_bytes((0, 255, 0))
+    processes: list[FakeProcess] = []
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        if "-c" in command and "copy" in command:
+            Path(command[-1]).write_bytes(b"cached-section")
+            process = FakeProcess(command, b"")
+        else:
+            process = FakeProcess(command, frames_blob)
+        process.stdin = None  # type: ignore[assignment]
+        processes.append(process)
+        return process
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        stream_session_factory=lambda: FakeSession(FakeUrlStream("https://media.example/vod.m3u8")),
+        vod_cache_dir=cache_dir,
+        cache_policy="write",
+        popen_factory=popen_factory,
+    )
+
+    frames = list(source.iter_window_frames("https://twitch.tv/videos/7", 20.0, 2.0, 1.0))
+
+    assert len(frames) == 1
+    assert len(processes) == 2
+    assert "-c" in processes[0].command
+    assert processes[0].command[-4:-2] == ["-f", "mpegts"]
+    ss_index = processes[1].command.index("-ss")
+    assert processes[1].command[ss_index : ss_index + 2] == ["-ss", "0.000"]
+    assert list(cache_dir.glob("*.json"))
+    assert not list(cache_dir.glob("*.partial"))

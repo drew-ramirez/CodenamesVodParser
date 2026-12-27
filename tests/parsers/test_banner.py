@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import numpy as np
+
 from app.parsers.gamelog import ClueEvent, GuessEvent
 from app.core.models import CardColor, PlayerRole, PlayerRosterEntry, TeamColor
 from app.parsers.banner import (
     _banner_signatures_equivalent,
     _build_banner_clue_event,
+    _clue_banner_has_visible_content,
     _drop_visible_events_when_banner_conflicts,
     _focus_visible_events_on_latest_turn,
     _infer_active_guessing_team,
@@ -131,7 +134,7 @@ def test_focus_visible_events_on_latest_turn_drops_older_clues_and_guesses_once_
         ),
     ]
 
-    focused = _focus_visible_events_on_latest_turn(events)
+    focused = _focus_visible_events_on_latest_turn(events, newest_first=False)
 
     assert len(focused) == 2
     assert isinstance(focused[0], ClueEvent)
@@ -280,6 +283,19 @@ def test_infer_active_guessing_team_requires_more_than_short_name_substring_nois
     assert _infer_active_guessing_team("WAIT FOR YOUR TURN, ARE GUESSING TEVD", _roster()) is None
 
 
+def test_clue_banner_visible_content_rejects_flat_empty_region() -> None:
+    frame = np.full((90, 600, 3), 60, dtype=np.uint8)
+
+    assert not _clue_banner_has_visible_content(frame)
+
+
+def test_clue_banner_visible_content_accepts_bright_text_like_region() -> None:
+    frame = np.full((90, 600, 3), 60, dtype=np.uint8)
+    frame[30:45, 120:220] = 230
+
+    assert _clue_banner_has_visible_content(frame)
+
+
 def test_build_banner_clue_event_does_not_flip_same_persistent_banner_to_opposite_team() -> None:
     history = [
         ClueEvent(
@@ -307,13 +323,73 @@ def test_build_banner_clue_event_does_not_flip_same_persistent_banner_to_opposit
     assert banner_event is None
 
 
-def test_build_banner_clue_event_rejects_zero_count_banner_noise() -> None:
+def test_build_banner_clue_event_recovers_first_guessing_clue_with_zero_count_ocr() -> None:
+    banner_event = _build_banner_clue_event(
+        clue_text="TEETH",
+        clue_count="0",
+        top_banner_text="WAIT FOR YOUR TURN, fembluca Cherry ARE GUESSING",
+        roster=[
+            PlayerRosterEntry(player_name="fembluca", display_name="fembluca", team_color=TeamColor.RED, role=PlayerRole.OPERATIVE),
+            PlayerRosterEntry(player_name="arker", display_name="arker", team_color=TeamColor.RED, role=PlayerRole.SPYMASTER),
+            PlayerRosterEntry(player_name="ty", display_name="ty", team_color=TeamColor.BLUE, role=PlayerRole.OPERATIVE),
+            PlayerRosterEntry(player_name="rush", display_name="rush", team_color=TeamColor.BLUE, role=PlayerRole.SPYMASTER),
+        ],
+        history=[],
+        left_counter=8,
+        right_counter=9,
+        timestamp_sec=83.0,
+    )
+
+    assert banner_event is not None
+    assert banner_event.clue_text == "TEETH"
+    assert banner_event.clue_count == "1"
+    assert banner_event.team_color is TeamColor.RED
+    assert banner_event.confidence == 0.72
+
+
+def test_build_banner_clue_event_recovers_first_clue_when_guessing_names_are_noisy() -> None:
+    banner_event = _build_banner_clue_event(
+        clue_text="TEETH",
+        clue_count="0",
+        top_banner_text="WAIT FOR YOUR TURN ARE GUESSING JEMBLUA TCHEY SHADOWIN",
+        roster=[
+            PlayerRosterEntry(player_name="fembluca", display_name="fembluca", team_color=TeamColor.RED, role=PlayerRole.OPERATIVE),
+            PlayerRosterEntry(player_name="cherry", display_name="Cherry", team_color=TeamColor.RED, role=PlayerRole.OPERATIVE),
+            PlayerRosterEntry(player_name="shadowsn", display_name="shadowsn", team_color=TeamColor.RED, role=PlayerRole.OPERATIVE),
+            PlayerRosterEntry(player_name="arker", display_name="arker", team_color=TeamColor.RED, role=PlayerRole.SPYMASTER),
+            PlayerRosterEntry(player_name="ty", display_name="ty", team_color=TeamColor.BLUE, role=PlayerRole.OPERATIVE),
+            PlayerRosterEntry(player_name="rush", display_name="rush", team_color=TeamColor.BLUE, role=PlayerRole.SPYMASTER),
+        ],
+        history=[],
+        left_counter=8,
+        right_counter=9,
+        timestamp_sec=510.0,
+    )
+
+    assert banner_event is not None
+    assert banner_event.clue_text == "TEETH"
+    assert banner_event.clue_count == "1"
+    assert banner_event.team_color is TeamColor.RED
+    assert banner_event.spymaster_name == "arker"
+
+
+def test_build_banner_clue_event_rejects_later_zero_count_banner_noise() -> None:
     banner_event = _build_banner_clue_event(
         clue_text="MZN",
         clue_count="0",
         top_banner_text="WAIT FOR YOUR TURN, near ARE GUESSING",
         roster=_roster(),
-        history=[],
+        history=[
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="ty",
+                clue_text="ANIMAL",
+                clue_count="2",
+                timestamp_sec=80.0,
+                sequence_index=0,
+                confidence=0.9,
+            )
+        ],
         left_counter=8,
         right_counter=9,
         timestamp_sec=83.0,
@@ -415,7 +491,7 @@ def test_focus_visible_events_on_latest_turn_keeps_only_latest_clue_row_once_new
         ),
     ]
 
-    focused = _focus_visible_events_on_latest_turn(events)
+    focused = _focus_visible_events_on_latest_turn(events, newest_first=False)
 
     assert len(focused) == 1
     assert isinstance(focused[0], ClueEvent)
@@ -444,11 +520,142 @@ def test_focus_visible_events_on_latest_turn_drops_older_clue_when_no_intervenin
         ),
     ]
 
-    focused = _focus_visible_events_on_latest_turn(events)
+    focused = _focus_visible_events_on_latest_turn(events, newest_first=False)
 
     assert len(focused) == 1
     assert isinstance(focused[0], ClueEvent)
     assert focused[0].clue_text == "IRELAND"
+
+
+def test_focus_visible_events_on_latest_turn_treats_top_log_row_as_newest() -> None:
+    events = [
+        GuessEvent(
+            player_name="ty",
+            word="ATLANTIS",
+            card_color=CardColor.BLUE,
+            timestamp_sec=544.0,
+            sequence_index=0,
+            confidence=0.85,
+        ),
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="rush",
+            clue_text="UNDERWATER",
+            clue_count="3",
+            timestamp_sec=542.0,
+            sequence_index=1,
+            confidence=0.9,
+        ),
+        GuessEvent(
+            player_name="fembluca",
+            word="DENTIST",
+            card_color=CardColor.RED,
+            timestamp_sec=520.0,
+            sequence_index=2,
+            confidence=0.8,
+        ),
+        ClueEvent(
+            team_color=TeamColor.RED,
+            spymaster_name="arker",
+            clue_text="TEETH",
+            clue_count="1",
+            timestamp_sec=518.0,
+            sequence_index=3,
+            confidence=0.9,
+        ),
+    ]
+
+    focused = _focus_visible_events_on_latest_turn(events, newest_first=True)
+
+    assert len(focused) == 2
+    assert isinstance(focused[0], ClueEvent)
+    assert focused[0].clue_text == "UNDERWATER"
+    assert isinstance(focused[1], GuessEvent)
+    assert focused[1].word == "ATLANTIS"
+
+
+def test_focus_visible_events_on_latest_turn_prefers_banner_matching_clue() -> None:
+    events = [
+        ClueEvent(
+            team_color=TeamColor.RED,
+            spymaster_name="arker",
+            clue_text="DENTISTGAMELOGTEETH",
+            clue_count="1",
+            timestamp_sec=542.0,
+            sequence_index=0,
+            confidence=0.3,
+        ),
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="rush",
+            clue_text="UNDERWATER",
+            clue_count="3",
+            timestamp_sec=542.0,
+            sequence_index=1,
+            confidence=0.92,
+        ),
+    ]
+
+    focused = _focus_visible_events_on_latest_turn(
+        events,
+        clue_banner_text="UNDERWATER",
+        clue_banner_count="6",
+    )
+
+    assert len(focused) == 1
+    assert isinstance(focused[0], ClueEvent)
+    assert focused[0].clue_text == "UNDERWATER"
+
+
+def test_focus_visible_events_on_latest_turn_keeps_guesses_after_banner_matching_clue() -> None:
+    events = [
+        ClueEvent(
+            team_color=TeamColor.RED,
+            spymaster_name="arker",
+            clue_text="GAMELOGTEETH",
+            clue_count="1",
+            timestamp_sec=598.0,
+            sequence_index=0,
+            confidence=0.76,
+        ),
+        GuessEvent(
+            player_name="unknown",
+            word="DENTIST",
+            card_color=CardColor.RED,
+            timestamp_sec=598.0,
+            sequence_index=1,
+            confidence=0.81,
+        ),
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="rush",
+            clue_text="UNDERWATER",
+            clue_count="1",
+            timestamp_sec=598.0,
+            sequence_index=2,
+            confidence=0.72,
+        ),
+        GuessEvent(
+            player_name="unknown",
+            word="ATLANTIS",
+            card_color=CardColor.BLUE,
+            timestamp_sec=598.0,
+            sequence_index=3,
+            confidence=0.97,
+        ),
+    ]
+
+    focused = _focus_visible_events_on_latest_turn(
+        events,
+        clue_banner_text="UNDERWATER",
+        clue_banner_count="6",
+    )
+
+    assert len(focused) == 2
+    assert isinstance(focused[0], ClueEvent)
+    assert focused[0].clue_text == "UNDERWATER"
+    assert isinstance(focused[1], GuessEvent)
+    assert focused[1].word == "ATLANTIS"
 
 
 def test_refine_visible_events_from_banner_keeps_stable_log_count_over_noisy_banner_count() -> None:

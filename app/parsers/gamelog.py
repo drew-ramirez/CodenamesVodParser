@@ -123,6 +123,7 @@ def parse_game_log(
     *,
     timestamp_sec: float,
     avatar_matches_by_row: dict[int, str] | None = None,
+    detail_mode: Literal["full", "semantic_fast"] = "full",
 ) -> list[ClueEvent | GuessEvent]:
     """Parse clue and guess events from the configured game-log ROI."""
 
@@ -147,6 +148,7 @@ def parse_game_log(
         timestamp_sec=timestamp_sec,
         global_detections=global_detections,
         avatar_matches_by_row=avatar_matches_by_row,
+        detail_mode=detail_mode,
     )
 
     events: list[ClueEvent | GuessEvent] = []
@@ -202,6 +204,7 @@ def _parse_structured_rows(
     timestamp_sec: float,
     global_detections: Sequence[OCRDetection],
     avatar_matches_by_row: dict[int, str] | None,
+    detail_mode: Literal["full", "semantic_fast"],
 ) -> list[ParsedLogRow]:
     row_boxes = _detect_row_containers(log_frame, global_detections)
     if not row_boxes:
@@ -232,6 +235,7 @@ def _parse_structured_rows(
             timestamp_sec=timestamp_sec,
             row_index=row_index,
             avatar_match_name=avatar_match_name,
+            detail_mode=detail_mode,
         )
         if parsed_row is not None:
             parsed_rows.append(parsed_row)
@@ -250,9 +254,17 @@ def _parse_structured_row(
     timestamp_sec: float,
     row_index: int,
     avatar_match_name: str | None,
+    detail_mode: Literal["full", "semantic_fast"],
 ) -> ParsedLogRow | None:
     del timestamp_sec
-    fields = _ocr_row_fields(log_frame, row_box, row_index=row_index, ocr_backend=ocr_backend, row_detections=row_detections)
+    fields = _ocr_row_fields(
+        log_frame,
+        row_box,
+        row_index=row_index,
+        ocr_backend=ocr_backend,
+        row_detections=row_detections,
+        detail_mode=detail_mode,
+    )
     name_field = fields["name"]
     main_field = fields["main"]
     count_field = fields["count"]
@@ -370,6 +382,7 @@ def _ocr_row_fields(
     row_index: int,
     ocr_backend: OCRBackend,
     row_detections: Sequence[OCRDetection],
+    detail_mode: Literal["full", "semantic_fast"] = "full",
 ) -> dict[str, ParsedRowField]:
     row_width = row_box.width
     row_height = row_box.height
@@ -431,6 +444,7 @@ def _ocr_row_fields(
                 ocr_backend=ocr_backend,
                 fallback_detections=row_detections,
                 profile=profile_by_field[field_name],  # type: ignore[arg-type]
+                detail_mode=detail_mode,
             )
         fields[field_name] = ParsedRowField(name=field_name, box=field_box, detections=detections)
 
@@ -446,12 +460,15 @@ def _detect_row_field(
     ocr_backend: OCRBackend,
     fallback_detections: Sequence[OCRDetection],
     profile: Literal["name_strip", "counter", "game_log"],
+    detail_mode: Literal["full", "semantic_fast"] = "full",
 ) -> list[OCRDetection]:
     if field_box is None:
         return []
     intersecting = _intersecting_detections(fallback_detections, field_box)
     if intersecting:
         return intersecting
+    if detail_mode == "semantic_fast" and field_name != "name":
+        return []
     crop = log_frame[field_box.top : field_box.bottom, field_box.left : field_box.right].copy()
     if crop.size == 0:
         return []

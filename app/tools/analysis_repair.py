@@ -10,7 +10,6 @@ from app.core.models import BoardCell, BoardState, ImageBoundingBox, PlayerRole,
 from app.infra.roi_config import crop_roi, load_roi_config
 from app.infra.vod_source import VodSource
 from app.reconstruction.workflows.seeded import (
-    _normalize_device_is_gpu,
     _parse_time_offset,
     _augment_analysis_with_dense_board_rescans,
     _refine_turn_guesses_with_visible_log_rescan,
@@ -19,7 +18,7 @@ from app.reconstruction.workflows.seeded import (
 )
 from app.parsers.board import estimate_board_cell_boxes
 from app.runtime.smoke.board_reveals import _capture_board_reveal_baseline
-from app.vision.ocr.backends import create_ocr_backend_with_preflight
+from app.vision.ocr.backends import build_ocr_backend_kwargs, create_ocr_backend_with_preflight
 
 DEFAULT_VISIBLE_RESCAN_FPS = 2.0
 DEFAULT_VISIBLE_RESCAN_PRE_ROLL_SEC = 6.0
@@ -121,7 +120,7 @@ def repair_analysis(
 
     ocr_backend = create_ocr_backend_with_preflight(
         ocr_backend_name,
-        gpu=_normalize_device_is_gpu(ocr_device),
+        **build_ocr_backend_kwargs(ocr_backend_name, ocr_device),
     )
     vod_source = VodSource(ffmpeg_path=ffmpeg_path, process_timeout_sec=process_timeout_sec)
     first_sample = next(vod_source.iter_window_frames(vod_url, start_sec, 1.0, 1.0), None)

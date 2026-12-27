@@ -14,10 +14,19 @@ from app.vision.ocr.backends import (
     OCRBackendError,
     OCRBackendPreflightError,
     PaddleOCRBackend,
+    build_ocr_backend_kwargs,
     create_ocr_backend,
     create_ocr_backend_with_preflight,
     preflight_ocr_backend,
 )
+
+
+def test_build_ocr_backend_kwargs_defaults_to_cpu_and_maps_backend_devices() -> None:
+    assert build_ocr_backend_kwargs("easyocr", None) == {"gpu": False}
+    assert build_ocr_backend_kwargs("easyocr", "gpu:0") == {"gpu": True}
+    assert build_ocr_backend_kwargs("paddle", None) == {"device": "cpu"}
+    assert build_ocr_backend_kwargs("paddle", "gpu") == {"device": "gpu:0"}
+    assert build_ocr_backend_kwargs("paddle", "gpu:1") == {"device": "gpu:1"}
 
 
 def test_create_ocr_backend_rejects_unknown_name() -> None:
@@ -69,6 +78,23 @@ def test_create_ocr_backend_with_preflight_runs_preflight_before_local_init(monk
 
     assert backend == {"gpu": False}
     assert preflight_calls == [("easyocr", {"timeout_sec": 60.0, "python_executable": None, "gpu": False})]
+
+
+def test_create_ocr_backend_with_preflight_skips_windows_easyocr_gpu_preflight(monkeypatch) -> None:
+    preflight_calls: list[tuple[str, dict[str, object]]] = []
+
+    monkeypatch.setattr(ocr_backends.sys, "platform", "win32")
+    monkeypatch.setattr(
+        ocr_backends,
+        "preflight_ocr_backend",
+        lambda backend_name="easyocr", **kwargs: preflight_calls.append((backend_name, kwargs)),
+    )
+    monkeypatch.setattr(ocr_backends, "create_ocr_backend", lambda backend_name="easyocr", **kwargs: kwargs)
+
+    backend = create_ocr_backend_with_preflight("easyocr", gpu=True)
+
+    assert backend == {"gpu": True}
+    assert preflight_calls == []
 
 
 def test_preflight_ocr_backend_raises_clear_error_when_child_reports_exception(monkeypatch) -> None:

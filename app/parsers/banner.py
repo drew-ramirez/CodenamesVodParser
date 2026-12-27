@@ -15,6 +15,10 @@ from app.vision.ocr.preprocessing import OCRBackend, collapse_whitespace, detect
 
 def _focus_visible_events_on_latest_turn(
     events: list[ClueEvent | GuessEvent],
+    *,
+    newest_first: bool = False,
+    clue_banner_text: str | None = None,
+    clue_banner_count: str | None = None,
 ) -> list[ClueEvent | GuessEvent]:
     clue_indexes = [
         index
@@ -23,9 +27,76 @@ def _focus_visible_events_on_latest_turn(
     ]
     if not clue_indexes:
         return list(events)
-    latest_clue_index = clue_indexes[-1]
+    if not newest_first:
+        latest_clue_index = _select_chronological_clue_index(
+            events,
+            clue_indexes,
+            clue_banner_text=clue_banner_text,
+            clue_banner_count=clue_banner_count,
+        )
+        return list(events[latest_clue_index:])
 
-    return list(events[latest_clue_index:])
+    latest_clue_index = _select_newest_first_clue_index(
+        events,
+        clue_indexes,
+        clue_banner_text=clue_banner_text,
+        clue_banner_count=clue_banner_count,
+    )
+    latest_clue = events[latest_clue_index]
+    guesses_after_clue = [
+        event
+        for event in reversed(events[:latest_clue_index])
+        if isinstance(event, GuessEvent)
+    ]
+    return [latest_clue, *guesses_after_clue]
+
+
+def _select_chronological_clue_index(
+    events: list[ClueEvent | GuessEvent],
+    clue_indexes: list[int],
+    *,
+    clue_banner_text: str | None,
+    clue_banner_count: str | None,
+) -> int:
+    if clue_banner_text:
+        for index in reversed(clue_indexes):
+            event = events[index]
+            assert isinstance(event, ClueEvent)
+            if not _should_override_clue_text(event.clue_text, clue_banner_text):
+                continue
+            if clue_banner_count and not _should_override_clue_count(event.clue_count, clue_banner_count):
+                continue
+            return index
+        for index in reversed(clue_indexes):
+            event = events[index]
+            assert isinstance(event, ClueEvent)
+            if _should_override_clue_text(event.clue_text, clue_banner_text):
+                return index
+    return clue_indexes[-1]
+
+
+def _select_newest_first_clue_index(
+    events: list[ClueEvent | GuessEvent],
+    clue_indexes: list[int],
+    *,
+    clue_banner_text: str | None,
+    clue_banner_count: str | None,
+) -> int:
+    if clue_banner_text:
+        for index in clue_indexes:
+            event = events[index]
+            assert isinstance(event, ClueEvent)
+            if not _should_override_clue_text(event.clue_text, clue_banner_text):
+                continue
+            if clue_banner_count and not _should_override_clue_count(event.clue_count, clue_banner_count):
+                continue
+            return index
+        for index in clue_indexes:
+            event = events[index]
+            assert isinstance(event, ClueEvent)
+            if _should_override_clue_text(event.clue_text, clue_banner_text):
+                return index
+    return clue_indexes[0]
 
 
 def _should_probe_visible_game_log(
@@ -195,8 +266,16 @@ def _build_banner_clue_event(
     if len(normalized_clue_text) < 4 or len(normalized_clue_text) > 16:
         return None
     normalized_count = str(clue_count or "").casefold()
+    previous_clue = _last_clue_event(history)
+    inferred_count_from_invalid_first_clue = False
     if normalized_count in {"0", "unknown"}:
-        return None
+        if previous_clue is not None:
+            return None
+        if "GUESSING" not in top_banner_text.upper():
+            return None
+        clue_count = "1"
+        normalized_count = "1"
+        inferred_count_from_invalid_first_clue = True
     if normalized_count == "infinity" and len(normalized_clue_text) < 5:
         return None
     roster_names = [
@@ -213,7 +292,6 @@ def _build_banner_clue_event(
         return None
 
     team_color = _infer_active_guessing_team(top_banner_text, roster)
-    previous_clue = _last_clue_event(history)
     if team_color is None:
         if (
             previous_clue is not None
@@ -222,6 +300,12 @@ def _build_banner_clue_event(
             return None
         if previous_clue is not None:
             team_color = _opposite_team(previous_clue.team_color)
+        else:
+            team_color = _infer_first_guessing_team_from_starting_counters(
+                left_counter=left_counter,
+                right_counter=right_counter,
+                top_banner_text=top_banner_text,
+            )
     if team_color is None:
         return None
 
@@ -240,8 +324,25 @@ def _build_banner_clue_event(
         clue_count=clue_count,
         timestamp_sec=timestamp_sec,
         sequence_index=0,
-        confidence=0.97,
+        confidence=0.72 if inferred_count_from_invalid_first_clue else 0.97,
     )
+
+
+def _infer_first_guessing_team_from_starting_counters(
+    *,
+    left_counter: int | None,
+    right_counter: int | None,
+    top_banner_text: str,
+) -> TeamColor | None:
+    if "GUESSING" not in top_banner_text.upper():
+        return None
+    if left_counter is None or right_counter is None:
+        return None
+    if abs(left_counter - right_counter) != 1:
+        return None
+    if right_counter > left_counter:
+        return TeamColor.RED
+    return TeamColor.BLUE
 
 
 def _parse_center_clue_banner(
@@ -261,6 +362,8 @@ def _parse_center_clue_banner(
         right = int(width * 0.81)
         clue_frame = frame[top:bottom, left:right]
     if clue_frame.size == 0:
+        return None, None
+    if not _clue_banner_has_visible_content(clue_frame):
         return None, None
 
     height, width = clue_frame.shape[:2]
@@ -307,6 +410,16 @@ def _parse_center_clue_banner(
     if clue_count is None:
         clue_count = _parse_center_clue_count_bubble(clue_frame, ocr_backend)
     return clue_text, clue_count
+
+
+def _clue_banner_has_visible_content(clue_frame: np.ndarray) -> bool:
+    grayscale = clue_frame.mean(axis=2) if clue_frame.ndim == 3 else clue_frame.astype(np.float32)
+    if grayscale.size == 0:
+        return False
+    contrast = float(grayscale.std())
+    bright_ratio = float((grayscale >= 145).mean())
+    dark_ratio = float((grayscale <= 45).mean())
+    return contrast >= 8.0 or bright_ratio >= 0.002 or dark_ratio >= 0.002
 
 
 def _parse_center_clue_count_bubble(

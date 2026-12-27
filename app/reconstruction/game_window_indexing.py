@@ -21,7 +21,7 @@ from app.vision.detection.frame_detectors import (
     parse_top_banner_text,
     start_game_button_visible,
 )
-from app.vision.ocr.backends import create_ocr_backend_with_preflight
+from app.vision.ocr.backends import build_ocr_backend_kwargs, create_ocr_backend_with_preflight
 
 
 class IndexedGameWindow(BaseModel):
@@ -50,12 +50,6 @@ def _parse_time_offset(value: str) -> float:
     return (int(hours) * 3600) + (int(minutes) * 60) + float(seconds)
 
 
-def _normalize_device_is_gpu(device: str | None) -> bool:
-    if device is None:
-        return False
-    return device.strip().lower().startswith("gpu")
-
-
 def index_vod_games(
     *,
     vod_url: str,
@@ -70,7 +64,7 @@ def index_vod_games(
     chunk_duration_sec: float,
 ) -> VODIndexResult:
     roi_config = load_roi_config(roi_config_path)
-    backend_kwargs = {"gpu": _normalize_device_is_gpu(ocr_device)}
+    backend_kwargs = build_ocr_backend_kwargs(ocr_backend_name, ocr_device)
     ocr_backend = create_ocr_backend_with_preflight(ocr_backend_name, **backend_kwargs)
     vod_source = VodSource(
         ffmpeg_path=ffmpeg_path,

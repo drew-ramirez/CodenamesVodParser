@@ -310,6 +310,45 @@ def test_reconstruct_game_routes_low_confidence_events_to_review_queue() -> None
     assert any(item.entity_type.value == "guess" for item in review_items)
 
 
+def test_reconstruct_game_can_preserve_repaired_input_order() -> None:
+    old_clue = ClueEvent(
+        team_color=TeamColor.RED,
+        spymaster_name="Zek 67",
+        clue_text="TEETH",
+        clue_count="1",
+        timestamp_sec=516.0,
+        sequence_index=0,
+        confidence=0.72,
+    )
+    new_clue = ClueEvent(
+        team_color=TeamColor.BLUE,
+        spymaster_name="fembluca",
+        clue_text="UNDERWATER",
+        clue_count="3",
+        timestamp_sec=546.0,
+        sequence_index=1,
+        confidence=0.99,
+    )
+    repaired_guess = GuessEvent(
+        player_name="Cherry",
+        word="DENTIST",
+        card_color=CardColor.RED,
+        timestamp_sec=568.0,
+        sequence_index=6,
+        confidence=0.88,
+    )
+
+    reconstruction = reconstruct_game(
+        [old_clue, repaired_guess, new_clue],
+        make_roster(),
+        preserve_input_order=True,
+    )
+
+    assert [turn.clue_text for turn in reconstruction.turns] == ["TEETH", "UNDERWATER"]
+    assert [guess.word for guess in reconstruction.turns[0].guesses] == ["DENTIST"]
+    assert reconstruction.turns[1].guesses == []
+
+
 def test_build_game_record_uses_reconstruction_output() -> None:
     reconstruction = reconstruct_game([], make_roster(), left_counter=0, right_counter=1)
 

@@ -75,10 +75,11 @@ def reconstruct_game(
     left_counter: int | None = None,
     right_counter: int | None = None,
     review_threshold: float = 0.8,
+    preserve_input_order: bool = False,
 ) -> GameReconstructionResult:
     """Convert ordered log events into turns, winner data, and review flags."""
 
-    ordered_events = sorted(events, key=lambda item: (item.timestamp_sec, item.sequence_index))
+    ordered_events = list(events) if preserve_input_order else sorted(events, key=lambda item: (item.timestamp_sec, item.sequence_index))
     roster_lookup = {player.display_name: player for player in roster}
 
     turns: list[TurnRecord] = []

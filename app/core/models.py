@@ -147,6 +147,9 @@ class GuessRecord(BaseModel):
     result: GuessResult
     timestamp_sec: float = Field(ge=0)
     confidence: float = Field(ge=0, le=1)
+    selector_name: str | None = None
+    selector_source: str | None = None
+    selector_confidence: float = Field(default=0.0, ge=0, le=1)
 
 
 class TurnRecord(BaseModel):

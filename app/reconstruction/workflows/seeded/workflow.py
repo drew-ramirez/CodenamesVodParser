@@ -28,7 +28,14 @@ from app.runtime.smoke.board_reveals import (
     _detect_board_reveal_guess_events,
     _sync_board_reveals_from_history,
 )
-from app.runtime.smoke.cycle.clue_window import _update_active_clue_window
+from app.runtime.smoke.cycle.clue_window import (
+    _classify_frame_phase,
+    _clear_stale_pending_clue,
+    _observe_clue_candidate,
+    _split_visible_clue_and_trailing_events,
+    _update_active_clue_window,
+    _visible_clue_requires_pending_promotion,
+)
 from app.runtime.smoke.cycle.history_merge import (
     _append_new_visible_events,
     _find_matching_clue_index_anywhere,
@@ -46,10 +53,10 @@ from app.vision.detection.frame_detectors import (
     parse_game_counters,
     parse_top_banner_text,
 )
-from app.vision.ocr.backends import create_ocr_backend_with_preflight
+from app.vision.ocr.backends import build_ocr_backend_kwargs, create_ocr_backend_with_preflight
 
 from .dense_board import _augment_analysis_with_dense_board_rescans, _refresh_analysis_winner_fields
-from .shared import _build_seeded_board_state, _load_seed, _normalize_device_is_gpu
+from .shared import _build_seeded_board_state, _load_seed
 from .turn_repair import (
     _refine_turn_guesses_with_visible_log_rescan,
     _restore_turn_stoppers_from_event_history,
@@ -85,7 +92,7 @@ def reconstruct_seeded_game(
     roster, board_words = _load_seed(seed_json_path)
     ocr_backend = create_ocr_backend_with_preflight(
         ocr_backend_name,
-        gpu=_normalize_device_is_gpu(ocr_device),
+        **build_ocr_backend_kwargs(ocr_backend_name, ocr_device),
     )
     vod_source = VodSource(ffmpeg_path=ffmpeg_path, process_timeout_sec=process_timeout_sec)
 
@@ -156,11 +163,16 @@ def reconstruct_seeded_game(
                 board_state,
                 timestamp_sec=sample.timestamp_sec,
             )
-            current_visible_events = _focus_visible_events_on_latest_turn(current_visible_events)
             current_visible_events = _refine_visible_events_from_banner(
                 current_visible_events,
                 top_banner_text=top_banner_text,
                 roster=roster,
+                clue_banner_text=clue_banner_text,
+                clue_banner_count=clue_banner_count,
+            )
+            current_visible_events = _focus_visible_events_on_latest_turn(
+                current_visible_events,
+                newest_first=False,
                 clue_banner_text=clue_banner_text,
                 clue_banner_count=clue_banner_count,
             )
@@ -169,7 +181,42 @@ def reconstruct_seeded_game(
                 current_visible_events,
                 banner_observation=banner_observation,
             )
-            saw_visible_clue = any(event.event_type == "clue" for event in current_visible_events)
+            visible_clue_candidate, current_visible_events = _split_visible_clue_and_trailing_events(
+                current_visible_events
+            )
+            saw_visible_clue = visible_clue_candidate is not None
+            frame_phase = _classify_frame_phase(top_banner_text)
+            promoted_clue_event = None
+            if visible_clue_candidate is not None and _visible_clue_requires_pending_promotion(
+                runtime_state,
+                visible_clue_candidate,
+            ):
+                promoted_clue_event = _observe_clue_candidate(
+                    runtime_state,
+                    visible_clue_candidate,
+                    source="visible_log",
+                    frame_phase=frame_phase,
+                    banner_observation=banner_observation,
+                    timestamp_sec=sample.timestamp_sec,
+                    saw_same_frame_guesses=any(event.event_type == "guess" for event in current_visible_events),
+                )
+                if promoted_clue_event is None:
+                    current_visible_events = []
+                else:
+                    runtime_state.history.append(promoted_clue_event)
+                    frame_new_events.append(promoted_clue_event)
+                    _update_active_clue_window(
+                        runtime_state,
+                        source="visible_log",
+                        events=[promoted_clue_event],
+                        timestamp_sec=sample.timestamp_sec,
+                    )
+            elif visible_clue_candidate is None:
+                _clear_stale_pending_clue(
+                    runtime_state,
+                    frame_phase=frame_phase,
+                    timestamp_sec=sample.timestamp_sec,
+                )
             new_events = _commit_visible_log_events(
                 runtime_state,
                 current_visible_events,

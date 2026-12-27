@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 from PIL import Image
 
@@ -11,9 +13,11 @@ from app.infra.roi_config import ROIConfig
 class FakeOCRBackend:
     def __init__(self, responses: dict[str, list[OCRDetection]]) -> None:
         self.responses = responses
+        self.calls: list[str | None] = []
 
     def detect_text(self, image: np.ndarray, *, hint: str | None = None) -> list[OCRDetection]:
         assert image.size > 0
+        self.calls.append(hint)
         return list(self.responses.get(hint or "", []))
 
 
@@ -147,6 +151,43 @@ def test_parse_game_log_extracts_clue_and_guess_events() -> None:
     assert events[3].player_name == "Cherry"
     assert events[3].word == "TAP"
     assert events[3].card_color.name == "RED"
+
+
+def test_semantic_fast_row_ocr_keeps_name_fallback_but_skips_other_fields() -> None:
+    log_frame = np.full((120, 180, 3), 48, dtype=np.uint8)
+    row_box = ImageBoundingBox(left=10, top=20, right=170, bottom=58)
+    backend = FakeOCRBackend(
+        {
+            "game_log:0:name": [
+                OCRDetection(
+                    text="Cherry",
+                    confidence=0.92,
+                    box=ImageBoundingBox(left=0, top=0, right=36, bottom=16),
+                )
+            ],
+            "game_log:0:main": [
+                OCRDetection(
+                    text="TABLE",
+                    confidence=0.98,
+                    box=ImageBoundingBox(left=0, top=0, right=42, bottom=16),
+                )
+            ],
+        }
+    )
+
+    fields = _ocr_row_fields(
+        log_frame,
+        row_box,
+        row_index=0,
+        ocr_backend=backend,
+        row_detections=[],
+        detail_mode="semantic_fast",
+    )
+
+    assert fields["name"].text == "Cherry"
+    assert fields["main"].detections == []
+    assert "game_log:0:name" in backend.calls
+    assert "game_log:0:main" not in backend.calls
 
 
 def test_parse_game_log_can_use_avatar_match_when_tiny_name_is_missing() -> None:
@@ -460,7 +501,11 @@ def test_parse_game_log_does_not_snap_guess_to_global_dictionary_only_words() ->
 
 
 def test_blank_game_log_returns_no_rows_not_exception() -> None:
-    frame = np.asarray(Image.open("build/debug/game3/smoke/smoke-start-000000.000.png").convert("RGB"))[:, :, ::-1].copy()
+    fixture_path = Path("build/debug/game3/smoke/smoke-start-000000.000.png")
+    if fixture_path.exists():
+        frame = np.asarray(Image.open(fixture_path).convert("RGB"))[:, :, ::-1].copy()
+    else:
+        frame = np.full((720, 1000, 3), 60, dtype=np.uint8)
     roi_config = make_roi_config()
 
     events = parse_game_log(

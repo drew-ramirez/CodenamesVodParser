@@ -48,7 +48,8 @@ def _sync_board_reveals_from_history(
         if key is None:
             continue
         synced_reveals[key] = event.card_color
-        synced_pending.pop(key, None)
+        if event.card_color is not CardColor.NEUTRAL:
+            synced_pending.pop(key, None)
     return synced_reveals, synced_pending
 
 
@@ -65,6 +66,8 @@ def _detect_board_reveal_guess_events(
     allow_board_reveal_scan: bool,
     minimum_confirmations: int = 2,
     minimum_black_confirmations: int = 3,
+    minimum_neutral_confirmations: int = 3,
+    minimum_neutral_confidence: float = 0.7,
     maximum_new_reveals_per_frame: int = 3,
 ) -> tuple[list[GuessEvent], dict[tuple[int, int], CardColor | None], PendingRevealState]:
     current_turn = _last_clue_event(history)
@@ -86,12 +89,15 @@ def _detect_board_reveal_guess_events(
 
         sample = _sample_board_cell_surface(board_frame, cell.box)
         current_color = _detect_revealed_card_color(sample, baseline_stats)
-        if previous_reveals.get(key) is not None:
-            current_pending.pop(key, None)
-            continue
         if current_color is None:
             current_pending.pop(key, None)
             continue
+        candidate_confidence = _score_board_reveal_candidate(sample, baseline_stats, current_color)
+        previous_color = previous_reveals.get(key)
+        if previous_color is not None:
+            if previous_color is not CardColor.NEUTRAL or current_color is CardColor.NEUTRAL:
+                current_pending.pop(key, None)
+                continue
 
         pending_color, pending_count = current_pending.get(key, (None, 0))
         if pending_color == current_color:
@@ -102,7 +108,11 @@ def _detect_board_reveal_guess_events(
         required_confirmations = minimum_confirmations
         if current_color is CardColor.BLACK:
             required_confirmations = max(required_confirmations, minimum_black_confirmations)
+        if current_color is CardColor.NEUTRAL:
+            required_confirmations = max(required_confirmations, minimum_neutral_confirmations)
         if pending_count < required_confirmations:
+            continue
+        if current_color is CardColor.NEUTRAL and candidate_confidence < minimum_neutral_confidence:
             continue
 
         current_reveals[key] = current_color
@@ -115,7 +125,7 @@ def _detect_board_reveal_guess_events(
                 card_color=current_color,
                 timestamp_sec=timestamp_sec,
                 sequence_index=(cell.row * 5) + cell.col,
-                confidence=0.7 if current_color is CardColor.BLACK else 0.88,
+                confidence=candidate_confidence,
             )
         )
 

@@ -12,6 +12,9 @@ from app.parsers.gamelog import ClueEvent, GuessEvent
 from app.vision.detection.frame_detectors import CounterObservation
 
 
+ParseGoal = Literal["stats", "track_record"]
+
+
 @dataclass(slots=True)
 class BannerObservation:
     timestamp_sec: float
@@ -29,6 +32,12 @@ class BannerObservation:
 @dataclass(slots=True)
 class VisibleLogState:
     previous_log_frame: object | None = None
+    previous_log_fingerprint: str | None = None
+    last_parsed_log_fingerprint: str | None = None
+    last_parsed_banner_signature: tuple[str, str | None] | None = None
+    last_parsed_active_window_signature: tuple[str, str | None] | None = None
+    last_parsed_counter_signature: tuple[int | None, int | None] | None = None
+    last_log_parse_ts: float | None = None
     previous_visible_events: list[ClueEvent | GuessEvent] = field(default_factory=list)
     quiet_log_frame_count: int = 0
     current_row_signatures: list[tuple[str, str, str, str]] = field(default_factory=list)
@@ -108,6 +117,9 @@ class FrameObservations:
 class CounterRuntimeState:
     stable_value: int | None = None
     last_observation: CounterObservation | None = None
+    last_crop_fingerprint: str | None = None
+    last_ocr_ts: float | None = None
+    stable_frame_count: int = 0
     zero_streak: int = 0
     confirmed_zero: bool = False
 
@@ -158,3 +170,5 @@ class SmokeParseResult(BaseModel):
     roi_probe_overlay_path: str | None = None
     roi_probe_crop_paths: dict[str, str] = Field(default_factory=dict)
     start_snapshot_path: str | None = None
+    runtime_metrics: dict[str, object] = Field(default_factory=dict)
+    validation_inputs: dict[str, object] = Field(default_factory=dict)
