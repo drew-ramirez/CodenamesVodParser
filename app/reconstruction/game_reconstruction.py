@@ -33,7 +33,7 @@ from app.vision.detection.frame_detectors import (
     parse_game_counters,
     parse_top_banner_text,
 )
-from app.infra.vod_source import FrameSample
+from app.infra.vod_source import FrameSample, VodSource, VodSourceError
 from app.vision.ocr.preprocessing import OCRBackend
 
 
@@ -315,6 +315,8 @@ def parse_game_window(
     review_threshold: float = 0.8,
     starting_team: TeamColor | None = None,
     snapshot_dir: str | Path | None = None,
+    vod_source: VodSource | None = None,
+    vod_url: str | None = None,
 ) -> tuple[GameRecord, list]:
     """Parse one game's frame window into a `GameRecord` and review queue rows."""
 
@@ -375,15 +377,15 @@ def parse_game_window(
     )
     review_items = materialize_review_items(reconstruction.review_flags)
     if review_items and snapshot_dir is not None:
-        snapshot_path = _save_game_log_snapshot(
-            ordered_frames[-1].frame_bgr,
-            roi_config,
-            snapshot_dir,
-            f"game-{game_index}-log",
+        attach_review_item_snapshots(
+            review_items,
+            snapshot_dir=snapshot_dir,
+            snapshot_stem_prefix=f"game-{game_index}",
+            roi_config=roi_config,
+            fallback_frame=ordered_frames[-1].frame_bgr,
+            vod_source=vod_source,
+            vod_url=vod_url,
         )
-        for item in review_items:
-            if item.snapshot_path is None:
-                item.snapshot_path = snapshot_path
     return record, review_items
 
 
@@ -396,6 +398,8 @@ def parse_segment_games(
     game_windows: Sequence[tuple[float, float]] | None = None,
     review_threshold: float = 0.8,
     snapshot_dir: str | Path | None = None,
+    vod_source: VodSource | None = None,
+    vod_url: str | None = None,
 ) -> tuple[list[GameRecord], list]:
     """Parse one segment's frame samples into one or more `GameRecord`s."""
 
@@ -433,6 +437,8 @@ def parse_segment_games(
             ocr_backend=ocr_backend,
             review_threshold=review_threshold,
             snapshot_dir=snapshot_dir,
+            vod_source=vod_source,
+            vod_url=vod_url,
         )
         records.append(record)
         review_items.extend(items)
@@ -582,6 +588,55 @@ def _save_game_log_snapshot(
     path = directory / f"{stem}.png"
     Image.fromarray(log_crop[:, :, ::-1]).save(path)
     return str(path)
+
+
+def attach_review_item_snapshots(
+    review_items: Sequence[object],
+    *,
+    snapshot_dir: str | Path,
+    snapshot_stem_prefix: str,
+    roi_config: ROIConfig,
+    fallback_frame: object,
+    vod_source: VodSource | None = None,
+    vod_url: str | None = None,
+) -> None:
+    """Attach review snapshots, preferring cached-VOD exports over sampled-frame crops."""
+
+    directory = Path(snapshot_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    exported_by_timestamp: dict[float, str] = {}
+    fallback_snapshot_path: str | None = None
+
+    for item in review_items:
+        existing_snapshot = getattr(item, "snapshot_path", None)
+        if existing_snapshot is not None:
+            continue
+
+        timestamp_sec = getattr(item, "timestamp_sec", None)
+        if vod_source is not None and vod_url is not None and timestamp_sec is not None:
+            timestamp_key = round(float(timestamp_sec), 3)
+            export_path = exported_by_timestamp.get(timestamp_key)
+            if export_path is None:
+                candidate_output_path = directory / f"{snapshot_stem_prefix}-{timestamp_key:010.3f}.png"
+                try:
+                    vod_source.export_frame(vod_url, timestamp_key, candidate_output_path, image_format="png")
+                except (VodSourceError, OSError, ValueError):
+                    export_path = None
+                else:
+                    export_path = str(candidate_output_path)
+                    exported_by_timestamp[timestamp_key] = export_path
+            if export_path is not None:
+                item.snapshot_path = export_path
+                continue
+
+        if fallback_snapshot_path is None:
+            fallback_snapshot_path = _save_game_log_snapshot(
+                fallback_frame,
+                roi_config,
+                directory,
+                f"{snapshot_stem_prefix}-log",
+            )
+        item.snapshot_path = fallback_snapshot_path
 
 
 def _find_matching_guess_index(

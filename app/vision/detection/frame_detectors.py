@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -331,41 +332,24 @@ def _estimate_counter_digit_for_threshold(
 
 def _count_mask_holes(mask: np.ndarray) -> tuple[int, list[tuple[float, float]]]:
     height, width = mask.shape
-    inverse_mask = ~mask
-    visited = np.zeros_like(inverse_mask, dtype=bool)
+    inverse_mask = (~mask).astype(np.uint8)
     hole_centers: list[tuple[float, float]] = []
     hole_count = 0
-    neighbors = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    label_count, _, stats, centroids = cv2.connectedComponentsWithStats(inverse_mask, connectivity=4)
 
-    for row in range(height):
-        for col in range(width):
-            if not inverse_mask[row, col] or visited[row, col]:
-                continue
-
-            stack = [(row, col)]
-            visited[row, col] = True
-            component: list[tuple[int, int]] = []
-            touches_border = False
-            while stack:
-                current_row, current_col = stack.pop()
-                component.append((current_row, current_col))
-                if current_row in {0, height - 1} or current_col in {0, width - 1}:
-                    touches_border = True
-                for row_delta, col_delta in neighbors:
-                    next_row = current_row + row_delta
-                    next_col = current_col + col_delta
-                    if not (0 <= next_row < height and 0 <= next_col < width):
-                        continue
-                    if visited[next_row, next_col] or not inverse_mask[next_row, next_col]:
-                        continue
-                    visited[next_row, next_col] = True
-                    stack.append((next_row, next_col))
-
-            if touches_border or len(component) < 10:
-                continue
+    label_index = 1
+    while label_index < int(label_count):
+        left, top, component_width, component_height, area = (int(value) for value in stats[label_index])
+        touches_border = (
+            left == 0
+            or top == 0
+            or (left + component_width) >= width
+            or (top + component_height) >= height
+        )
+        if not touches_border and area >= 10:
             hole_count += 1
-            average_row = sum(item_row for item_row, _ in component) / len(component)
-            average_col = sum(item_col for _, item_col in component) / len(component)
-            hole_centers.append((average_row, average_col))
+            center_x, center_y = centroids[label_index]
+            hole_centers.append((float(center_y), float(center_x)))
+        label_index += 1
 
     return hole_count, hole_centers

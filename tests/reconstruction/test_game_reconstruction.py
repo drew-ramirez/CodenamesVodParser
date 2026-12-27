@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import app.reconstruction.game_reconstruction as game_assembler
+from pathlib import Path
 
-from app.core.models import CardColor, GuessResult, ImageBoundingBox, OCRDetection, PlayerRole, PlayerRosterEntry, TeamColor, WinReason
+import app.reconstruction.game_reconstruction as game_assembler
+from PIL import Image
+
+from app.core.models import CardColor, GuessResult, ImageBoundingBox, OCRDetection, PlayerRole, PlayerRosterEntry, ReviewEntityType, TeamColor, WinReason
 
 from app.parsers.gamelog import ClueEvent, GuessEvent
-from app.review.queue import materialize_review_items
+from app.review.queue import ReviewFlag, materialize_review_items
 from app.infra.roi_config import ROIConfig
 from app.infra.vod_source import FrameSample
 from app.vision.ocr.preprocessing import generate_ocr_variants
@@ -71,6 +74,19 @@ class SequencedOCRBackend:
         if not sequence:
             return []
         return list(sequence[min(index, len(sequence) - 1)])
+
+
+class FakeExportVodSource:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, float, str]] = []
+
+    def export_frame(self, vod_url: str, timestamp_sec: float, output_path: str | Path, *, image_format: str = "png", jpeg_quality: int = 2) -> Path:
+        del jpeg_quality
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.calls.append((vod_url, timestamp_sec, image_format))
+        Image.new("RGB", (4, 2), color=(12, 34, 56)).save(path)
+        return path
 
 
 def make_roi_config() -> ROIConfig:
@@ -527,6 +543,71 @@ def test_parse_segment_games_slices_multiple_windows() -> None:
     assert records[0].winner_team is TeamColor.BLUE
     assert records[1].winner_team is TeamColor.RED
     assert review_items == []
+
+
+def test_parse_game_window_prefers_cached_vod_export_for_review_snapshots(monkeypatch) -> None:
+    frame = make_base_frame()
+    log_box = ImageBoundingBox(left=800, top=300, right=980, bottom=540)
+    paint_region(frame, log_box, (25, 25, 25))
+    monkeypatch.setattr(
+        game_assembler,
+        "reconstruct_game",
+        lambda *args, **kwargs: game_assembler.GameReconstructionResult(
+            review_flags=[
+                ReviewFlag(
+                    entity_type=ReviewEntityType.TURN,
+                    entity_id="turn:0",
+                    reason="Low-confidence clue parsing",
+                    confidence=0.55,
+                    timestamp_sec=10.0,
+                )
+            ]
+        ),
+    )
+    backend = SequencedOCRBackend(
+        {
+            "blue:operative:in_game": [
+                OCRDetection(text="â€ ", confidence=0.92, box=ImageBoundingBox(left=20, top=20, right=40, bottom=40))
+            ],
+            "blue:spymaster:in_game": [
+                OCRDetection(text="fembluca", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=90, bottom=40))
+            ],
+            "board:0:0": [
+                OCRDetection(text="ANTARCTICA", confidence=0.97, box=ImageBoundingBox(left=1, top=1, right=10, bottom=10))
+            ],
+            "left_counter": [
+                *repeat_counter_sequence(
+                    [[OCRDetection(text="0", confidence=0.95, box=ImageBoundingBox(left=1, top=1, right=10, bottom=10))]]
+                ),
+            ],
+            "right_counter": [
+                *repeat_counter_sequence(
+                    [[OCRDetection(text="1", confidence=0.95, box=ImageBoundingBox(left=1, top=1, right=10, bottom=10))]]
+                ),
+            ],
+        }
+    )
+    vod_source = FakeExportVodSource()
+    snapshot_dir = Path("build/test-temp/review-snapshots-export")
+
+    _record, review_items = parse_game_window(
+        vod_id="vod-3",
+        game_index=1,
+        frame_samples=[FrameSample(timestamp_sec=10.0, frame_bgr=frame, frame_index_in_window=0)],
+        roi_config=make_roi_config(),
+        ocr_backend=backend,
+        review_threshold=0.8,
+        snapshot_dir=snapshot_dir,
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+    )
+
+    assert len(review_items) == 1
+    assert review_items[0].timestamp_sec == 10.0
+    assert review_items[0].snapshot_path is not None
+    assert Path(review_items[0].snapshot_path).exists()
+    assert Path(review_items[0].snapshot_path).name == "game-1-000010.000.png"
+    assert vod_source.calls == [("debug_snapshots/clips/game3-full.ts", 10.0, "png")]
 
 
 def test_derive_game_windows_skips_setup_and_finds_end_state() -> None:

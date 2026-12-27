@@ -8,6 +8,14 @@ from app.core.models import BoardCell, BoardState, CardColor
 from app.parsers.banner import _last_clue_event
 from app.parsers.gamelog import ClueEvent, GuessEvent
 from app.infra.roi_config import ROIConfig, crop_roi
+from app.runtime.smoke.board_reveal_stats import (
+    capture_board_reveal_baseline,
+    cell_color_statistics as _cell_color_statistics,
+    detect_hsv,
+    detect_revealed_card_color as _detect_revealed_card_color,
+    sample_board_cell_surface as _sample_board_cell_surface,
+    score_board_reveal_candidate as _score_board_reveal_candidate,
+)
 
 PendingRevealState = dict[tuple[int, int], tuple[CardColor, int]]
 
@@ -17,12 +25,7 @@ def _capture_board_reveal_baseline(
     roi_config: ROIConfig,
     board_state: BoardState,
 ) -> dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]:
-    board_frame = crop_roi(frame, roi_config.require("board_region"))
-    baseline: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
-    for cell in board_state.cells:
-        sample = _sample_board_cell_surface(board_frame, cell.box)
-        baseline[(cell.row, cell.col)] = _cell_color_statistics(sample)
-    return baseline
+    return capture_board_reveal_baseline(frame, roi_config, board_state)
 
 
 def _sync_board_reveals_from_history(
@@ -122,53 +125,47 @@ def _detect_board_reveal_guess_events(
     return new_events, current_reveals, current_pending
 
 
-def _sample_board_cell_surface(board_frame: np.ndarray, box: BoardCell | object) -> np.ndarray:
-    cell_frame = board_frame[box.top : box.bottom, box.left : box.right]
-    height, width = cell_frame.shape[:2]
-    if height <= 0 or width <= 0:
-        return cell_frame.copy()
-    top = max(int(round(height * 0.16)), 0)
-    bottom = max(int(round(height * 0.48)), top + 1)
-    left = max(int(round(width * 0.18)), 0)
-    right = max(int(round(width * 0.82)), left + 1)
-    return cell_frame[top:bottom, left:right].copy()
+def _detect_board_reveal_guess_candidates(
+    frame: np.ndarray,
+    *,
+    roi_config: ROIConfig,
+    board_state: BoardState,
+    baseline: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
+    previous_reveals: dict[tuple[int, int], CardColor | None],
+    history: list[ClueEvent | GuessEvent],
+    timestamp_sec: float,
+    unresolved_keys: set[tuple[int, int]] | None = None,
+) -> dict[tuple[int, int], GuessEvent]:
+    current_turn = _last_clue_event(history)
+    if current_turn is None:
+        return {}
 
+    board_frame = crop_roi(frame, roi_config.require("board_region"))
+    candidates: dict[tuple[int, int], GuessEvent] = {}
 
-def _cell_color_statistics(sample: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if sample.size == 0:
-        return np.zeros(3, dtype=np.float32), np.zeros(3, dtype=np.float32)
-    mean_bgr = sample.reshape(-1, sample.shape[-1]).mean(axis=0).astype(np.float32)
-    hsv = np.asarray(detect_hsv(sample), dtype=np.float32)
-    return mean_bgr, hsv
+    for cell in board_state.cells:
+        key = (cell.row, cell.col)
+        if unresolved_keys is not None and key not in unresolved_keys:
+            continue
+        if previous_reveals.get(key) is not None and (unresolved_keys is None or key not in unresolved_keys):
+            continue
 
+        baseline_stats = baseline.get(key)
+        if baseline_stats is None:
+            continue
 
-def detect_hsv(sample: np.ndarray) -> np.ndarray:
-    import cv2
+        sample = _sample_board_cell_surface(board_frame, cell.box)
+        current_color = _detect_revealed_card_color(sample, baseline_stats)
+        if current_color is None:
+            continue
 
-    hsv = cv2.cvtColor(sample, cv2.COLOR_BGR2HSV)
-    return hsv.reshape(-1, hsv.shape[-1]).mean(axis=0)
+        candidates[key] = GuessEvent(
+            player_name="unknown",
+            word=cell.word,
+            card_color=current_color,
+            timestamp_sec=timestamp_sec,
+            sequence_index=(cell.row * 5) + cell.col,
+            confidence=_score_board_reveal_candidate(sample, baseline_stats, current_color),
+        )
 
-
-def _detect_revealed_card_color(
-    sample: np.ndarray,
-    baseline_stats: tuple[np.ndarray, np.ndarray],
-) -> CardColor | None:
-    if sample.size == 0:
-        return None
-
-    mean_bgr, mean_hsv = _cell_color_statistics(sample)
-    baseline_bgr, baseline_hsv = baseline_stats
-    delta_bgr = float(np.linalg.norm(mean_bgr - baseline_bgr))
-    delta_hsv = float(np.linalg.norm(mean_hsv - baseline_hsv))
-    if delta_bgr < 48.0 and delta_hsv < 44.0:
-        return None
-
-    blue, green, red = map(float, mean_bgr[:3])
-    hue, saturation, value = map(float, mean_hsv[:3])
-    if red > blue + 40.0 and red > green + 25.0 and saturation > 110.0:
-        return CardColor.RED
-    if blue > red + 28.0 and blue > green + 15.0 and 75.0 <= hue <= 135.0 and saturation > 95.0:
-        return CardColor.BLUE
-    if value < 70.0 and saturation < 125.0:
-        return CardColor.BLACK
-    return CardColor.NEUTRAL
+    return candidates

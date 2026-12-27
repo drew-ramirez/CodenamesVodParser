@@ -54,6 +54,20 @@ class ActiveClueWindow:
 
 
 @dataclass(slots=True)
+class RecentlyClosedClue:
+    clue_text: str
+    clue_count: str | None
+    team_color: TeamColor | None
+    closed_at_ts: float
+    confidence: float = 0.0
+    sources: set[str] = field(default_factory=set)
+
+    @property
+    def signature(self) -> tuple[str, str | None]:
+        return (self.clue_text, self.clue_count)
+
+
+@dataclass(slots=True)
 class PendingClueCandidate:
     event: ClueEvent
     first_seen_ts: float
@@ -61,6 +75,7 @@ class PendingClueCandidate:
     phase_first_seen: str
     last_phase: str
     consecutive_frames: int = 1
+    strict_signature_frames: int = 1
     best_confidence: float = 0.0
     sources: set[str] = field(default_factory=set)
     banner_confirmed: bool = False
@@ -102,7 +117,10 @@ class SmokeRuntimeState:
     history: list[ClueEvent | GuessEvent] = field(default_factory=list)
     visible_log: VisibleLogState = field(default_factory=VisibleLogState)
     active_clue_window: ActiveClueWindow | None = None
+    recently_closed_clue: RecentlyClosedClue | None = None
     pending_clue: PendingClueCandidate | None = None
+    clue_candidate_diagnostics: list[dict[str, object]] = field(default_factory=list)
+    counter_stop_diagnostics: list[dict[str, object]] = field(default_factory=list)
     banner_signature: tuple[str, str | None] | None = None
     pending_guess_evidence: list[PendingGuessEvidence] = field(default_factory=list)
     pending_assassin_guess: PendingGuessEvidence | None = None
@@ -127,11 +145,14 @@ class SmokeParseResult(BaseModel):
     requested_start_sec: float = Field(ge=0)
     stop_sec: float = Field(ge=0)
     stop_reason: Literal["counter_zero", "assassin", "play_next", "winner_banner", "window_exhausted"]
+    wall_clock_sec: float | None = Field(default=None, ge=0)
     game_record: GameRecord | None = None
     review_items: list[dict[str, object]] = Field(default_factory=list)
     roster: list[PlayerRosterEntry] = Field(default_factory=list)
     board_words: list[str] = Field(default_factory=list)
     change_events: list[SmokeChangeEvent] = Field(default_factory=list)
+    clue_candidate_diagnostics: list[dict[str, object]] = Field(default_factory=list)
+    counter_stop_diagnostics: list[dict[str, object]] = Field(default_factory=list)
     first_frame_snapshot_path: str | None = None
     first_preready_snapshot_path: str | None = None
     roi_probe_overlay_path: str | None = None

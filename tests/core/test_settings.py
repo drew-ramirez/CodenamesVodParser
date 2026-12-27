@@ -18,6 +18,7 @@ def test_settings_load_from_env_file() -> None:
                 "TWITCH_ACCESS_TOKEN=test-token",
                 "TWITCH_STREAMER_LOGIN=TieWhy",
                 "FFMPEG_PATH= C:/ffmpeg/bin/ffmpeg.exe ",
+                "FFMPEG_HWACCEL= cuda ",
             ]
         ),
         encoding="utf-8",
@@ -29,6 +30,7 @@ def test_settings_load_from_env_file() -> None:
     assert settings.twitch_access_token == "test-token"
     assert settings.twitch_streamer_login == "tiewhy"
     assert settings.ffmpeg_path == "C:/ffmpeg/bin/ffmpeg.exe"
+    assert settings.ffmpeg_hwaccel == "cuda"
 
 
 def test_require_twitch_api_credentials_raises_when_missing(monkeypatch) -> None:
@@ -48,3 +50,9 @@ def test_require_twitch_api_credentials_raises_when_missing(monkeypatch) -> None
 def test_blank_ffmpeg_path_is_rejected() -> None:
     with pytest.raises(ValidationError, match="ffmpeg_path must not be blank"):
         Settings(ffmpeg_path="   ")
+
+
+def test_blank_ffmpeg_hwaccel_is_normalized_to_none() -> None:
+    settings = Settings(_env_file=None, ffmpeg_hwaccel="   ")
+
+    assert settings.ffmpeg_hwaccel is None

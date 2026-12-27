@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     twitch_client_secret: str | None = None
     twitch_streamer_login: str = "tiewhy"
     ffmpeg_path: str = "ffmpeg"
+    ffmpeg_hwaccel: str | None = None
     sqlite_url: str = DEFAULT_SQLITE_URL
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
@@ -44,6 +45,11 @@ class Settings(BaseSettings):
             cleaned = value.strip()
             return cleaned or None
         return value
+
+    @field_validator("ffmpeg_hwaccel", mode="before")
+    @classmethod
+    def _normalize_optional_runtime_string(cls, value: object) -> object:
+        return cls._normalize_optional_string(value)
 
     @field_validator("twitch_streamer_login", "ffmpeg_path", "sqlite_url", mode="before")
     @classmethod

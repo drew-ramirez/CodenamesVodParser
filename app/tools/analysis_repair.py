@@ -19,7 +19,7 @@ from app.reconstruction.workflows.seeded import (
 )
 from app.parsers.board import estimate_board_cell_boxes
 from app.runtime.smoke.board_reveals import _capture_board_reveal_baseline
-from app.vision.ocr.backends import create_ocr_backend
+from app.vision.ocr.backends import create_ocr_backend_with_preflight
 
 DEFAULT_VISIBLE_RESCAN_FPS = 2.0
 DEFAULT_VISIBLE_RESCAN_PRE_ROLL_SEC = 6.0
@@ -119,7 +119,10 @@ def repair_analysis(
     if stop_sec <= start_sec:
         raise ValueError("analysis start/stop window is invalid")
 
-    ocr_backend = create_ocr_backend(ocr_backend_name, gpu=_normalize_device_is_gpu(ocr_device))
+    ocr_backend = create_ocr_backend_with_preflight(
+        ocr_backend_name,
+        gpu=_normalize_device_is_gpu(ocr_device),
+    )
     vod_source = VodSource(ffmpeg_path=ffmpeg_path, process_timeout_sec=process_timeout_sec)
     first_sample = next(vod_source.iter_window_frames(vod_url, start_sec, 1.0, 1.0), None)
     if first_sample is None:

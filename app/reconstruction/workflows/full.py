@@ -29,7 +29,7 @@ from app.parsers.roster import parse_rosters
 from app.parsers.selectors.attribution import attribute_selectors_from_analysis
 from app.parsers.selectors.resolution import merge_selector_results_into_analysis, resolve_selector_fields_inplace
 from app.vision.detection.frame_detectors import parse_game_counters, parse_top_banner_text, setup_screen_visible
-from app.vision.ocr.backends import create_ocr_backend
+from app.vision.ocr.backends import create_ocr_backend_with_preflight
 
 
 @dataclass(frozen=True, slots=True)
@@ -929,7 +929,7 @@ def reconstruct_game_segment(
 ) -> dict[str, Any]:
     roi_config = load_roi_config(roi_config_path)
     backend_kwargs = {"gpu": _normalize_device_is_gpu(ocr_device)}
-    ocr_backend = create_ocr_backend(ocr_backend_name, **backend_kwargs)
+    ocr_backend = create_ocr_backend_with_preflight(ocr_backend_name, **backend_kwargs)
     vod_source = VodSource(
         ffmpeg_path=ffmpeg_path,
         process_timeout_sec=process_timeout_sec,

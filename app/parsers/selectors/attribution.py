@@ -21,7 +21,7 @@ from app.parsers.roster import (
     average_hash,
 )
 from app.infra.roi_config import NormalizedROI, crop_roi, load_roi_config
-from app.vision.ocr.backends import create_ocr_backend
+from app.vision.ocr.backends import create_ocr_backend_with_preflight
 from app.vision.ocr.preprocessing import collapse_whitespace, detect_text_with_fallback, prepare_ocr_image
 from app.infra.vod_source import VodSource
 
@@ -464,7 +464,7 @@ def attribute_selectors_from_analysis(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     backend_kwargs = {"gpu": _normalized_device_is_gpu(ocr_device)}
-    ocr_backend = create_ocr_backend(ocr_backend_name, **backend_kwargs)
+    ocr_backend = create_ocr_backend_with_preflight(ocr_backend_name, **backend_kwargs)
     vod_source = VodSource(ffmpeg_path=ffmpeg_path, process_timeout_sec=process_timeout_sec)
 
     reference_timestamp_sec = _reference_timestamp_sec(analysis)

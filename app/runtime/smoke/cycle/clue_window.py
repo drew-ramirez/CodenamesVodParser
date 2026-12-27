@@ -13,6 +13,7 @@ from app.runtime.smoke.runtime_models import (
     BannerObservation,
     PendingClueCandidate,
     PendingGuessEvidence,
+    RecentlyClosedClue,
     SmokeRuntimeState,
 )
 from app.vision.detection.frame_detectors import is_winner_banner_text
@@ -122,8 +123,15 @@ def _observe_clue_candidate(
         )
         runtime_state.pending_clue = pending
     else:
+        same_signature = _clue_signature_strict_match(
+            pending.event.clue_text,
+            pending.event.clue_count,
+            candidate.clue_text,
+            candidate.clue_count,
+        ) and pending.event.team_color == candidate.team_color
         if timestamp_sec > pending.last_seen_ts + 1e-6:
             pending.consecutive_frames += 1
+            pending.strict_signature_frames = pending.strict_signature_frames + 1 if same_signature else 1
         pending.last_seen_ts = timestamp_sec
         pending.last_phase = frame_phase
         pending.best_confidence = max(pending.best_confidence, candidate.confidence)
@@ -135,14 +143,38 @@ def _observe_clue_candidate(
         if candidate.confidence >= pending.event.confidence:
             pending.event = candidate
 
-    if not _should_open_new_turn_from_candidate(
+    can_open_new_turn = _should_open_new_turn_from_candidate(
         runtime_state,
         pending.event,
         banner_observation=banner_observation,
         frame_phase=frame_phase,
+    )
+    if not can_open_new_turn and _should_replace_stale_active_clue_with_pending(
+        runtime_state,
+        pending,
+        frame_phase=frame_phase,
     ):
+        can_open_new_turn = True
+    if not can_open_new_turn:
+        _record_clue_candidate_diagnostic(
+            runtime_state,
+            pending,
+            source=source,
+            frame_phase=frame_phase,
+            open_new_turn_rejected=True,
+            promotion_rejected=False,
+        )
         return None
-    if not _should_promote_pending_clue(runtime_state, pending, frame_phase=frame_phase):
+    should_promote = _should_promote_pending_clue(runtime_state, pending, frame_phase=frame_phase)
+    if not should_promote:
+        _record_clue_candidate_diagnostic(
+            runtime_state,
+            pending,
+            source=source,
+            frame_phase=frame_phase,
+            open_new_turn_rejected=False,
+            promotion_rejected=True,
+        )
         return None
 
     promoted = pending.event.model_copy(
@@ -173,6 +205,11 @@ def _clue_candidate_contamination_flags(
         flags.add("short_unconfirmed")
     if str(candidate.clue_count or "").casefold() == "infinity" and not _visible_clue_matches_banner(candidate, banner_observation):
         flags.add("infinity_unconfirmed")
+    if not _visible_clue_matches_banner(candidate, banner_observation) and _looks_like_recent_guess_residue(
+        runtime_state,
+        candidate,
+    ):
+        flags.add("guess_residue")
     active_window = runtime_state.active_clue_window
     if active_window is not None and candidate.team_color != active_window.team_color:
         active_text = _normalize_clue_text(active_window.clue_text)
@@ -193,6 +230,8 @@ def _should_promote_pending_clue(
     first_clue = not any(isinstance(event, ClueEvent) for event in runtime_state.history)
     if pending.visible_log_confirmed and not pending.banner_confirmed and pending.saw_same_frame_guesses:
         return pending.consecutive_frames >= 3 and pending.best_confidence >= 0.9
+    if _should_fast_promote_clean_visible_log_turn(runtime_state, pending, frame_phase=frame_phase):
+        return True
     if pending.banner_confirmed and pending.visible_log_confirmed:
         return True
     if pending.banner_confirmed:
@@ -200,8 +239,117 @@ def _should_promote_pending_clue(
     if pending.visible_log_confirmed:
         if first_clue and pending.best_confidence >= 0.85 and frame_phase in {"spymaster_entering_clue", "between_turns"}:
             return True
-        return pending.consecutive_frames >= 2 and (first_clue or frame_phase == "spymaster_entering_clue")
+        if frame_phase != "spymaster_entering_clue":
+            return False
+        return pending.strict_signature_frames >= 3 and pending.best_confidence >= 0.82
     return False
+
+
+def _should_fast_promote_clean_visible_log_turn(
+    runtime_state: SmokeRuntimeState,
+    pending: PendingClueCandidate,
+    *,
+    frame_phase: FramePhase,
+) -> bool:
+    if not pending.visible_log_confirmed or pending.banner_confirmed:
+        return False
+    if pending.saw_same_frame_guesses or pending.best_confidence < 0.88:
+        return False
+    if frame_phase not in {"spymaster_entering_clue", "between_turns"}:
+        return False
+
+    latest_committed_clue = _latest_clue_event(runtime_state.history)
+    if latest_committed_clue is None:
+        return False
+    if pending.event.team_color == latest_committed_clue.team_color:
+        return False
+    return pending.event.timestamp_sec - latest_committed_clue.timestamp_sec >= 30.0
+
+
+def _should_replace_stale_active_clue_with_pending(
+    runtime_state: SmokeRuntimeState,
+    pending: PendingClueCandidate,
+    *,
+    frame_phase: FramePhase,
+) -> bool:
+    active_window = runtime_state.active_clue_window
+    if active_window is None:
+        return False
+    if frame_phase not in {"operatives_guessing", "guess_confirm"}:
+        return False
+    if not (pending.banner_confirmed and pending.visible_log_confirmed):
+        return False
+    if pending.consecutive_frames < 2 or pending.contamination_flags:
+        return False
+    if "banner" in active_window.sources:
+        return False
+    if active_window.confidence > 0.8:
+        return False
+    if _active_window_has_attached_guesses(runtime_state.history, active_window):
+        return False
+    if _is_low_confidence_fragment_of_active_clue(active_window, pending.event):
+        return False
+    return True
+
+
+def _record_clue_candidate_diagnostic(
+    runtime_state: SmokeRuntimeState,
+    pending: PendingClueCandidate,
+    *,
+    source: str,
+    frame_phase: FramePhase,
+    open_new_turn_rejected: bool,
+    promotion_rejected: bool,
+) -> None:
+    active_window = runtime_state.active_clue_window
+    runtime_state.clue_candidate_diagnostics.append(
+        {
+            "timestamp_sec": pending.last_seen_ts,
+            "clue_text": pending.event.clue_text,
+            "clue_count": pending.event.clue_count,
+            "source": source,
+            "frame_phase": frame_phase,
+            "contamination_flags": sorted(pending.contamination_flags),
+            "banner_confirmed": pending.banner_confirmed,
+            "visible_log_confirmed": pending.visible_log_confirmed,
+            "consecutive_frames": pending.consecutive_frames,
+            "strict_signature_frames": pending.strict_signature_frames,
+            "active_clue_signature": None if active_window is None else list(active_window.signature),
+            "open_new_turn_rejected": open_new_turn_rejected,
+            "promotion_rejected": promotion_rejected,
+        }
+    )
+
+
+def _looks_like_recent_guess_residue(
+    runtime_state: SmokeRuntimeState,
+    candidate: ClueEvent,
+) -> bool:
+    candidate_text = _normalize_clue_text(candidate.clue_text)
+    if len(candidate_text) < 6:
+        return False
+
+    latest_clue = _latest_clue_event(runtime_state.history)
+    if latest_clue is None or candidate.timestamp_sec - latest_clue.timestamp_sec > 180.0:
+        return False
+
+    recent_guess_words = [
+        _normalize_clue_text(event.word)
+        for event in reversed(runtime_state.history)
+        if isinstance(event, GuessEvent) and candidate.timestamp_sec - event.timestamp_sec <= 120.0
+    ]
+    recent_guess_words = [word for word in recent_guess_words if len(word) >= 4]
+    if not recent_guess_words:
+        return False
+
+    fragment_hits: set[str] = set()
+    for word in recent_guess_words[:8]:
+        if word in candidate_text and len(candidate_text) >= len(word) + 3:
+            return True
+        for fragment in {word[:3], word[-3:], word[:4], word[-4:]}:
+            if len(fragment) >= 3 and fragment in candidate_text:
+                fragment_hits.add(fragment)
+    return len(fragment_hits) >= 2 and len(candidate_text) >= 8
 
 
 def _should_open_new_turn_from_candidate(
@@ -221,6 +369,12 @@ def _should_open_new_turn_from_candidate(
     ):
         return False
     if active_window is None:
+        if _candidate_matches_recently_closed_clue(
+            runtime_state,
+            candidate,
+            banner_observation=banner_observation,
+        ):
+            return False
         return True
     if _clue_signature_exactly_matches_window(candidate, active_window):
         return True
@@ -250,6 +404,67 @@ def _active_window_is_closed(
     return timestamp_sec - active_window.last_seen_ts >= 30.0
 
 
+def _candidate_matches_recently_closed_clue(
+    runtime_state: SmokeRuntimeState,
+    candidate: ClueEvent,
+    *,
+    banner_observation: BannerObservation,
+) -> bool:
+    recently_closed = runtime_state.recently_closed_clue
+    if recently_closed is None:
+        return False
+    age_sec = candidate.timestamp_sec - recently_closed.closed_at_ts
+    if age_sec < 0 or age_sec > 45.0:
+        return False
+    if _visible_clue_matches_banner(candidate, banner_observation) and _strongly_supports_new_clue_count(
+        recently_closed,
+        candidate,
+    ):
+        return False
+
+    closed_text = _normalize_clue_text(recently_closed.clue_text)
+    candidate_text = _normalize_clue_text(candidate.clue_text)
+    if not closed_text or not candidate_text:
+        return False
+    text_matches = (
+        closed_text == candidate_text
+        or closed_text in candidate_text
+        or candidate_text in closed_text
+        or SequenceMatcher(a=closed_text, b=candidate_text).ratio() >= 0.9
+    )
+    if not text_matches:
+        return False
+
+    closed_count = str(recently_closed.clue_count or "").casefold()
+    candidate_count = str(candidate.clue_count or "").casefold()
+    weaker_or_noisier_count = (
+        candidate_count != closed_count
+        and (
+            not candidate_count.isdigit()
+            or not closed_count.isdigit()
+            or int(candidate_count) <= int(closed_count)
+        )
+    )
+    team_drift = recently_closed.team_color != candidate.team_color
+    lower_confidence = candidate.confidence <= recently_closed.confidence + 0.02
+    return weaker_or_noisier_count or lower_confidence or team_drift
+
+
+def _strongly_supports_new_clue_count(
+    recently_closed: RecentlyClosedClue,
+    candidate: ClueEvent,
+) -> bool:
+    closed_count = str(recently_closed.clue_count or "").casefold()
+    candidate_count = str(candidate.clue_count or "").casefold()
+    if not candidate_count:
+        return False
+    if closed_count == candidate_count:
+        return candidate.confidence >= recently_closed.confidence + 0.08
+    if candidate_count.isdigit() and closed_count.isdigit():
+        return int(candidate_count) > int(closed_count) and candidate.confidence >= recently_closed.confidence + 0.08
+    return candidate.confidence >= recently_closed.confidence + 0.12
+
+
 def _clear_stale_pending_clue(
     runtime_state: SmokeRuntimeState,
     *,
@@ -272,6 +487,43 @@ def _clear_stale_pending_clue(
         return
     if timestamp_sec - pending.last_seen_ts > 4.0:
         runtime_state.pending_clue = None
+
+
+def _close_active_clue_window_from_new_events(
+    runtime_state: SmokeRuntimeState,
+    events: Sequence[ClueEvent | GuessEvent],
+    *,
+    timestamp_sec: float,
+) -> None:
+    active_window = runtime_state.active_clue_window
+    if active_window is None or active_window.team_color is None:
+        return
+    for event in events:
+        if not isinstance(event, GuessEvent):
+            continue
+        if event.card_color in {CardColor.BLACK, CardColor.NEUTRAL}:
+            runtime_state.recently_closed_clue = RecentlyClosedClue(
+                clue_text=active_window.clue_text,
+                clue_count=active_window.clue_count,
+                team_color=active_window.team_color,
+                closed_at_ts=timestamp_sec,
+                confidence=active_window.confidence,
+                sources=set(active_window.sources),
+            )
+            runtime_state.active_clue_window = None
+            return
+        if event.card_color.value != active_window.team_color.value:
+            runtime_state.recently_closed_clue = RecentlyClosedClue(
+                clue_text=active_window.clue_text,
+                clue_count=active_window.clue_count,
+                team_color=active_window.team_color,
+                closed_at_ts=timestamp_sec,
+                confidence=active_window.confidence,
+                sources=set(active_window.sources),
+            )
+            runtime_state.active_clue_window = None
+            return
+    active_window.last_seen_ts = max(active_window.last_seen_ts, timestamp_sec)
 
 
 def _update_active_clue_window(
@@ -316,6 +568,7 @@ def _update_active_clue_window(
         confidence=clue_event.confidence,
         sources={source},
     )
+    runtime_state.recently_closed_clue = None
 
 
 def _should_suppress_same_team_clue_candidate(
@@ -563,6 +816,13 @@ def _active_window_has_attached_guesses(
     history: Sequence[ClueEvent | GuessEvent],
     active_window: ActiveClueWindow,
 ) -> bool:
+    return _count_active_window_attached_guesses(history, active_window) > 0
+
+
+def _active_window_attached_guesses(
+    history: Sequence[ClueEvent | GuessEvent],
+    active_window: ActiveClueWindow,
+) -> list[GuessEvent]:
     matching_index = next(
         (
             index
@@ -579,5 +839,51 @@ def _active_window_has_attached_guesses(
         None,
     )
     if matching_index is None:
+        return []
+    return [event for event in history[matching_index + 1 :] if isinstance(event, GuessEvent)]
+
+
+def _count_active_window_attached_guesses(
+    history: Sequence[ClueEvent | GuessEvent],
+    active_window: ActiveClueWindow,
+) -> int:
+    return len(_active_window_attached_guesses(history, active_window))
+
+
+def _count_active_window_resolved_guesses(
+    history: Sequence[ClueEvent | GuessEvent],
+    active_window: ActiveClueWindow,
+) -> int:
+    return sum(
+        1
+        for event in _active_window_attached_guesses(history, active_window)
+        if event.card_color is not CardColor.NEUTRAL
+    )
+
+
+def _active_window_has_unresolved_guesses(
+    history: Sequence[ClueEvent | GuessEvent],
+    active_window: ActiveClueWindow | None,
+) -> bool:
+    if active_window is None:
         return False
-    return any(isinstance(event, GuessEvent) for event in history[matching_index + 1 :])
+
+    attached_guess_count = _count_active_window_resolved_guesses(history, active_window)
+    clue_count_text = str(active_window.clue_count or "").strip()
+    if clue_count_text.isdigit():
+        return attached_guess_count < int(clue_count_text)
+    return attached_guess_count == 0
+
+
+def _active_window_recovery_target_count(
+    history: Sequence[ClueEvent | GuessEvent],
+    active_window: ActiveClueWindow | None,
+) -> int:
+    if active_window is None:
+        return 0
+
+    resolved_guess_count = _count_active_window_resolved_guesses(history, active_window)
+    clue_count_text = str(active_window.clue_count or "").strip()
+    if clue_count_text.isdigit():
+        return max(0, int(clue_count_text) - resolved_guess_count)
+    return 0 if resolved_guess_count > 0 else 1

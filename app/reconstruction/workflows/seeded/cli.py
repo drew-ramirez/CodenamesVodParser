@@ -46,6 +46,7 @@ def main() -> int:
         fps=args.fps,
         game_index=args.game_index,
         selector_output_dir=Path(args.output_json).parent / "selector_attribution",
+        review_snapshot_dir=Path(args.output_json).parent / "review_snapshots",
         selector_window_sec=args.selector_window_sec,
         selector_fps=args.selector_fps,
         enable_selector_attribution=not args.skip_selector_attribution,

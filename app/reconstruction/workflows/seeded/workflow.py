@@ -17,7 +17,11 @@ from app.parsers.banner import (
 from app.parsers.gamelog import log_has_changed, parse_game_log
 from app.parsers.selectors.attribution import attribute_selectors_from_analysis
 from app.parsers.selectors.resolution import merge_selector_results_into_analysis, resolve_selector_fields_inplace
-from app.reconstruction.game_reconstruction import build_game_record, reconstruct_game
+from app.reconstruction.game_reconstruction import (
+    attach_review_item_snapshots,
+    build_game_record,
+    reconstruct_game,
+)
 from app.review.queue import materialize_review_items
 from app.runtime.smoke.board_reveals import (
     _capture_board_reveal_baseline,
@@ -42,7 +46,7 @@ from app.vision.detection.frame_detectors import (
     parse_game_counters,
     parse_top_banner_text,
 )
-from app.vision.ocr.backends import create_ocr_backend
+from app.vision.ocr.backends import create_ocr_backend_with_preflight
 
 from .dense_board import _augment_analysis_with_dense_board_rescans, _refresh_analysis_winner_fields
 from .shared import _build_seeded_board_state, _load_seed, _normalize_device_is_gpu
@@ -71,6 +75,7 @@ def reconstruct_seeded_game(
     fps: float,
     game_index: int,
     selector_output_dir: Path,
+    review_snapshot_dir: Path,
     selector_window_sec: float,
     selector_fps: float,
     enable_selector_attribution: bool = True,
@@ -78,7 +83,10 @@ def reconstruct_seeded_game(
 ) -> dict[str, object]:
     roi_config = load_roi_config(roi_config_path)
     roster, board_words = _load_seed(seed_json_path)
-    ocr_backend = create_ocr_backend(ocr_backend_name, gpu=_normalize_device_is_gpu(ocr_device))
+    ocr_backend = create_ocr_backend_with_preflight(
+        ocr_backend_name,
+        gpu=_normalize_device_is_gpu(ocr_device),
+    )
     vod_source = VodSource(ffmpeg_path=ffmpeg_path, process_timeout_sec=process_timeout_sec)
 
     runtime_state = SmokeRuntimeState()
@@ -264,6 +272,17 @@ def reconstruct_seeded_game(
         players=roster,
         reconstruction=reconstruction,
     )
+    review_queue_items = materialize_review_items(reconstruction.review_flags)
+    if review_queue_items:
+        attach_review_item_snapshots(
+            review_queue_items,
+            snapshot_dir=review_snapshot_dir,
+            snapshot_stem_prefix=f"seeded-game-{game_index}",
+            roi_config=roi_config,
+            fallback_frame=frame,
+            vod_source=vod_source,
+            vod_url=vod_url,
+        )
     review_items = [
         {
             "entity_type": item.entity_type.value,
@@ -273,7 +292,7 @@ def reconstruct_seeded_game(
             "snapshot_path": item.snapshot_path,
             "confidence": item.confidence,
         }
-        for item in materialize_review_items(reconstruction.review_flags)
+        for item in review_queue_items
     ]
     analysis = {
         "vod_url": vod_url,

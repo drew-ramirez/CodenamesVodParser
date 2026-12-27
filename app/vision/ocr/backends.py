@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import inspect
 import math
+import os
+import subprocess
+import sys
 from typing import Any, Literal
 
 import numpy as np
@@ -12,9 +16,36 @@ import numpy as np
 from app.core.models import ImageBoundingBox, OCRDetection
 from app.vision.ocr.preprocessing import OCRBackend
 
+OCR_PREFLIGHT_SENTINEL = "__OCR_PREFLIGHT__"
+OCR_PREFLIGHT_PAYLOAD_ENV = "CODENAMES_OCR_PREFLIGHT_PAYLOAD"
+OCR_PREFLIGHT_TIMEOUT_SEC = 60.0
+OCR_PREFLIGHT_SCRIPT = """
+import json
+import os
+
+from app.vision.ocr.backends import create_ocr_backend
+
+payload = json.loads(os.environ[%r])
+try:
+    create_ocr_backend(payload["backend_name"], **payload["kwargs"])
+except BaseException as exc:
+    print(%r + json.dumps({
+        "ok": False,
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+    }))
+    raise SystemExit(1)
+
+print(%r + json.dumps({"ok": True}))
+""" % (OCR_PREFLIGHT_PAYLOAD_ENV, OCR_PREFLIGHT_SENTINEL, OCR_PREFLIGHT_SENTINEL)
+
 
 class OCRBackendError(RuntimeError):
     """Raised when an OCR backend cannot be created or used."""
+
+
+class OCRBackendPreflightError(OCRBackendError):
+    """Raised when OCR backend initialization fails in the preflight subprocess."""
 
 
 def create_ocr_backend(
@@ -28,6 +59,118 @@ def create_ocr_backend(
     if backend_name == "easyocr":
         return EasyOCRBackend(**kwargs)
     raise ValueError(f"Unsupported OCR backend: {backend_name}")
+
+
+def preflight_ocr_backend(
+    backend_name: Literal["paddle", "easyocr"] = "easyocr",
+    *,
+    timeout_sec: float = OCR_PREFLIGHT_TIMEOUT_SEC,
+    python_executable: str | None = None,
+    **kwargs: Any,
+) -> None:
+    """Fail fast if the OCR backend cannot initialize in a fresh subprocess."""
+
+    payload = json.dumps({"backend_name": backend_name, "kwargs": kwargs})
+    command = [python_executable or sys.executable, "-c", OCR_PREFLIGHT_SCRIPT]
+    env = os.environ.copy()
+    env[OCR_PREFLIGHT_PAYLOAD_ENV] = payload
+
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OCRBackendPreflightError(
+            f"OCR backend preflight timed out after {timeout_sec:.1f}s for {backend_name}."
+        ) from exc
+
+    response = _parse_preflight_response(completed.stdout)
+    if completed.returncode == 0 and response is not None and response.get("ok") is True:
+        return
+
+    if response is not None and response.get("ok") is False:
+        error_type = str(response.get("error_type") or "RuntimeError")
+        message = str(response.get("message") or "backend initialization failed")
+        raise OCRBackendPreflightError(
+            f"OCR backend preflight failed for {backend_name}: {error_type}: {message}"
+        )
+
+    detail = _last_nonempty_line(completed.stderr) or _last_nonempty_line(completed.stdout)
+    raise OCRBackendPreflightError(
+        _format_preflight_failure_message(
+            backend_name=backend_name,
+            returncode=completed.returncode,
+            detail=detail,
+        )
+    )
+
+
+def create_ocr_backend_with_preflight(
+    backend_name: Literal["paddle", "easyocr"] = "easyocr",
+    *,
+    timeout_sec: float = OCR_PREFLIGHT_TIMEOUT_SEC,
+    python_executable: str | None = None,
+    **kwargs: Any,
+) -> OCRBackend:
+    """Preflight OCR initialization in a subprocess, then create the backend locally."""
+
+    preflight_ocr_backend(
+        backend_name,
+        timeout_sec=timeout_sec,
+        python_executable=python_executable,
+        **kwargs,
+    )
+    return create_ocr_backend(backend_name, **kwargs)
+
+
+def _parse_preflight_response(stdout: str) -> dict[str, Any] | None:
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith(OCR_PREFLIGHT_SENTINEL):
+            continue
+        payload = line.removeprefix(OCR_PREFLIGHT_SENTINEL)
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _last_nonempty_line(text: str) -> str | None:
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _format_preflight_failure_message(*, backend_name: str, returncode: int, detail: str | None) -> str:
+    message = (
+        f"OCR backend preflight failed for {backend_name}: "
+        f"{_describe_preflight_returncode(returncode)} (exit code {returncode})."
+    )
+    if detail:
+        return f"{message} {detail}"
+    return message
+
+
+def _describe_preflight_returncode(returncode: int) -> str:
+    normalized = returncode & 0xFFFFFFFF
+    if returncode == -11:
+        return "child process crashed with SIGSEGV"
+    if normalized == 0xC0000005:
+        return "child process crashed with a native access violation"
+    if normalized == 0xC0000409:
+        return "child process crashed with a native stack buffer overrun"
+    if normalized == 0xC000001D:
+        return "child process crashed with an illegal instruction"
+    return "child process exited before reporting a backend initialization result"
 
 
 @dataclass

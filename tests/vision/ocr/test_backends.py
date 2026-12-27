@@ -3,11 +3,21 @@ from __future__ import annotations
 import sys
 import types
 import builtins
+import subprocess
 
 import numpy as np
 import pytest
 
-from app.vision.ocr.backends import EasyOCRBackend, OCRBackendError, PaddleOCRBackend, create_ocr_backend
+import app.vision.ocr.backends as ocr_backends
+from app.vision.ocr.backends import (
+    EasyOCRBackend,
+    OCRBackendError,
+    OCRBackendPreflightError,
+    PaddleOCRBackend,
+    create_ocr_backend,
+    create_ocr_backend_with_preflight,
+    preflight_ocr_backend,
+)
 
 
 def test_create_ocr_backend_rejects_unknown_name() -> None:
@@ -43,6 +53,58 @@ def test_easyocr_backend_raises_clear_error_when_missing(monkeypatch) -> None:
 
     with pytest.raises(OCRBackendError):
         EasyOCRBackend()
+
+
+def test_create_ocr_backend_with_preflight_runs_preflight_before_local_init(monkeypatch) -> None:
+    preflight_calls: list[tuple[str, dict[str, object]]] = []
+
+    monkeypatch.setattr(
+        ocr_backends,
+        "preflight_ocr_backend",
+        lambda backend_name="easyocr", **kwargs: preflight_calls.append((backend_name, kwargs)),
+    )
+    monkeypatch.setattr(ocr_backends, "create_ocr_backend", lambda backend_name="easyocr", **kwargs: kwargs)
+
+    backend = create_ocr_backend_with_preflight("easyocr", gpu=False)
+
+    assert backend == {"gpu": False}
+    assert preflight_calls == [("easyocr", {"timeout_sec": 60.0, "python_executable": None, "gpu": False})]
+
+
+def test_preflight_ocr_backend_raises_clear_error_when_child_reports_exception(monkeypatch) -> None:
+    payload = (
+        "noise\n"
+        '__OCR_PREFLIGHT__{"ok": false, "error_type": "OSError", "message": "shm.dll failed"}\n'
+    )
+    monkeypatch.setattr(
+        ocr_backends.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, stdout=payload, stderr=""),
+    )
+
+    with pytest.raises(OCRBackendPreflightError, match="OSError: shm\\.dll failed"):
+        preflight_ocr_backend("easyocr", gpu=False)
+
+
+def test_preflight_ocr_backend_raises_clear_error_when_child_crashes(monkeypatch) -> None:
+    monkeypatch.setattr(
+        ocr_backends.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 3221225477, stdout="", stderr=""),
+    )
+
+    with pytest.raises(OCRBackendPreflightError, match="native access violation"):
+        preflight_ocr_backend("easyocr", gpu=False)
+
+
+def test_preflight_ocr_backend_raises_clear_error_on_timeout(monkeypatch) -> None:
+    def fake_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(ocr_backends.subprocess, "run", fake_run)
+
+    with pytest.raises(OCRBackendPreflightError, match="timed out after 60.0s"):
+        preflight_ocr_backend("easyocr", gpu=False)
 
 
 def test_paddle_backend_translates_results(monkeypatch) -> None:

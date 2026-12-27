@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+import app.vision.detection.frame_detectors as frame_detectors_module
 from app.vision.detection.frame_detectors import (
     CounterObservation,
     detect_assassin_in_events,
@@ -29,7 +30,18 @@ class FakeOCRBackend:
         return list(self.responses.get(hint or "", []))
 
 
-STARTUP_FIXTURE_DIR = Path("build/debug/game3/smoke")
+def _resolve_startup_fixture_dir() -> Path:
+    for candidate in (
+        Path("build/debug/game3/smoke"),
+        Path("build/debug/game3/full-780-no-hwdecode-log"),
+        Path("build/debug/game3/full-780-safer-rerun-2"),
+    ):
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError("No game3 smoke fixture directory is available in build/debug/game3")
+
+
+STARTUP_FIXTURE_DIR = _resolve_startup_fixture_dir()
 
 
 def make_roi_config() -> ROIConfig:
@@ -143,6 +155,39 @@ def test_parse_counter_observation_uses_counter_shape_fallback_for_game3_left_co
     assert observation.confidence >= 0.97
     assert observation.raw_text == "0"
     assert observation.variant_name is not None
+
+
+def test_parse_counter_observation_uses_builtin_range_when_module_global_is_shadowed() -> None:
+    counter = np.asarray(Image.open(STARTUP_FIXTURE_DIR / "smoke-probe-left-counter-000000.000.png").convert("RGB"))[
+        :, :, ::-1
+    ].copy()
+    had_range = hasattr(frame_detectors_module, "range")
+    original_range = getattr(frame_detectors_module, "range", None)
+    frame_detectors_module.range = 1
+    try:
+        observation = parse_counter_observation(
+            counter,
+            FakeOCRBackend(
+                {
+                    "left_counter": [
+                        OCRDetection(
+                            text="0",
+                            confidence=0.94,
+                            box=ImageBoundingBox(left=1, top=1, right=8, bottom=10),
+                        )
+                    ]
+                }
+            ),
+            hint="left_counter",
+        )
+    finally:
+        if had_range:
+            frame_detectors_module.range = original_range
+        else:
+            delattr(frame_detectors_module, "range")
+
+    assert observation.value == 8
+    assert observation.confidence >= 0.97
 
 
 def test_banner_detectors_use_targeted_ocr_regions() -> None:

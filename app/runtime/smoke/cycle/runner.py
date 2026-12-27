@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Literal, cast
 
 import numpy as np
 from PIL import Image
 
-from app.core.models import BoardCell, CardColor, PlayerRosterEntry
+from app.core.models import BoardCell, CardColor, PlayerRosterEntry, TeamColor
 from app.infra.roi_config import ROIConfig, crop_roi
 from app.infra.vod_source import VodSource
 from app.parsers.banner import (
@@ -21,11 +22,17 @@ from app.parsers.board import parse_board_words
 from app.parsers.gamelog import ClueEvent, GuessEvent, log_has_changed, parse_game_log
 from app.parsers.roster import parse_rosters
 from app.reconstruction.game_reconstruction import build_game_record, reconstruct_game
+from app.reconstruction.workflows.seeded.shared import _build_seeded_board_state
 from app.review.queue import materialize_review_items
 from app.runtime.smoke.board_reveals import (
     _capture_board_reveal_baseline,
+    _detect_board_reveal_guess_candidates,
     _detect_board_reveal_guess_events,
     _sync_board_reveals_from_history,
+)
+from app.runtime.smoke.final_recovery_selector import (
+    finalize_final_recovery_votes as _shared_finalize_final_recovery_votes,
+    record_final_recovery_vote as _shared_record_final_recovery_vote,
 )
 from app.runtime.smoke.observations import (
     _board_is_usable,
@@ -40,9 +47,11 @@ from app.runtime.smoke.observations import (
     _roster_signature,
 )
 from app.runtime.smoke.runtime_models import (
+    ActiveClueWindow,
     BannerObservation,
     CounterRuntimeState,
     FrameObservations,
+    RecentlyClosedClue,
     SmokeChangeEvent,
     SmokeParseResult,
     SmokeRuntimeState,
@@ -59,8 +68,12 @@ from app.vision.detection.frame_detectors import (
 from app.vision.ocr.preprocessing import OCRBackend
 
 from .clue_window import (
+    _active_window_attached_guesses,
+    _active_window_has_unresolved_guesses,
+    _active_window_recovery_target_count,
     _banner_supports_active_window_strict,
     _classify_frame_phase,
+    _close_active_clue_window_from_new_events,
     _clear_stale_pending_clue,
     _observe_clue_candidate,
     _observe_pending_assassin_guess,
@@ -101,6 +114,9 @@ def smoke_parse_game_cycle(
     game_index: int = 0,
     snapshot_dir: str | Path | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    seeded_roster: list[PlayerRosterEntry] | None = None,
+    seeded_board_words: list[str] | None = None,
+    seeded_history: list[ClueEvent | GuessEvent] | None = None,
 ) -> SmokeParseResult:
     """Parse one real VOD game cycle from a bounded window until a stop condition is met"""
 
@@ -112,15 +128,19 @@ def smoke_parse_game_cycle(
         raise ValueError("idle_fps and active_fps must be > 0")
     if active_window_sec <= 0:
         raise ValueError("active_window_sec must be > 0")
+    if seeded_board_words is not None and len(seeded_board_words) != 25:
+        raise ValueError("seeded_board_words must contain exactly 25 entries")
 
-    candidate_roster: list[PlayerRosterEntry] = []
+    candidate_roster: list[PlayerRosterEntry] = list(seeded_roster or [])
     candidate_board_state = None
-    roster: list[PlayerRosterEntry] | None = None
+    roster: list[PlayerRosterEntry] | None = list(seeded_roster) if seeded_roster else None
     board_state = None
     roster_observations: dict[tuple[str, str, str], dict[str, tuple[int, int, PlayerRosterEntry]]] = {}
     board_observations: dict[tuple[int, int], dict[str, tuple[int, int, BoardCell]]] = {}
     game_start_sec: float | None = None
     runtime_state = SmokeRuntimeState()
+    if seeded_history:
+        _prime_runtime_state_from_seeded_history(runtime_state, seeded_history)
     change_events: list[SmokeChangeEvent] = []
     board_reveal_baseline: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] | None = None
     previous_board_reveals: dict[tuple[int, int], CardColor | None] = {}
@@ -156,6 +176,20 @@ def smoke_parse_game_cycle(
             yielded_any_frames = True
             frame = sample.frame_bgr
             stop_sec = sample.timestamp_sec
+            if board_state is None and seeded_board_words is not None:
+                board_state = _build_seeded_board_state(frame, roi_config, seeded_board_words)
+                candidate_board_state = board_state
+                runtime_state.board_locked = True
+                runtime_state.board_lock_timestamp = sample.timestamp_sec
+                _emit_progress(
+                    progress_callback,
+                    f"[game] board seeded at {sample.timestamp_sec:.3f}s (quality={_board_quality(board_state)})",
+                )
+            if seeded_history and sample.timestamp_sec == start_sec:
+                _emit_progress(
+                    progress_callback,
+                    f"[game] history seeded with {len(seeded_history)} event(s)",
+                )
             if (
                 snapshots_path is not None
                 and first_preready_snapshot_path is None
@@ -207,7 +241,7 @@ def smoke_parse_game_cycle(
             runtime_state.last_left_counter = left_counter
             runtime_state.last_right_counter = right_counter
 
-            parsed_roster = parse_rosters(frame, roi_config, ocr_backend)
+            parsed_roster = [] if seeded_roster is not None else parse_rosters(frame, roi_config, ocr_backend)
             if parsed_roster:
                 _observe_roster(roster_observations, parsed_roster)
                 voted_roster = _materialize_roster_observations(roster_observations)
@@ -225,7 +259,7 @@ def smoke_parse_game_cycle(
                     )
 
             current_board_state = None
-            if not setup_visible:
+            if seeded_board_words is None and not setup_visible:
                 current_board_state = parse_board_words(frame, roi_config, ocr_backend)
                 if current_board_state is not None:
                     _observe_board_state(board_observations, current_board_state)
@@ -491,6 +525,10 @@ def smoke_parse_game_cycle(
                 )
 
             if board_reveal_baseline is not None:
+                relaxed_endgame_reveal_scan = _should_relax_endgame_reveal_scan(
+                    runtime_state,
+                    frame_phase=frame_phase,
+                )
                 new_board_guess_events, previous_board_reveals, pending_board_reveals = _detect_board_reveal_guess_events(
                     frame,
                     roi_config=roi_config,
@@ -501,9 +539,12 @@ def smoke_parse_game_cycle(
                     history=runtime_state.history,
                     timestamp_sec=sample.timestamp_sec,
                     allow_board_reveal_scan=(
-                        runtime_state.visible_log.quiet_log_frame_count >= 1
-                        and _phase_allows_board_reveal_scan(frame_phase)
+                        _phase_allows_board_reveal_scan(frame_phase)
                         and runtime_state.active_clue_window is not None
+                        and (
+                            runtime_state.visible_log.quiet_log_frame_count >= 1
+                            or relaxed_endgame_reveal_scan
+                        )
                     ),
                 )
                 frame_observations.board_guess_events = new_board_guess_events
@@ -549,6 +590,11 @@ def smoke_parse_game_cycle(
                     progress_callback,
                     f"[log-change] {sample.timestamp_sec:.3f}s no semantic delta",
                 )
+            _close_active_clue_window_from_new_events(
+                runtime_state,
+                frame_new_events,
+                timestamp_sec=sample.timestamp_sec,
+            )
             runtime_state.visible_log.previous_log_frame = log_frame
 
             confirmed_assassin = _observe_pending_assassin_guess(
@@ -573,7 +619,62 @@ def smoke_parse_game_cycle(
                 break
 
             if runtime_state.left_counter_state.confirmed_zero or runtime_state.right_counter_state.confirmed_zero:
+                final_sweep_events: list[GuessEvent] = []
+                if board_reveal_baseline is not None:
+                    final_sweep_events, previous_board_reveals, pending_board_reveals = _attempt_final_counter_zero_guess_recovery(
+                        frame=frame,
+                        vod_source=vod_source,
+                        vod_url=vod_url,
+                        roi_config=roi_config,
+                        ocr_backend=ocr_backend,
+                        roster=roster,
+                        board_state=board_state,
+                        runtime_state=runtime_state,
+                        banner_observation=banner_observation,
+                        timestamp_sec=sample.timestamp_sec,
+                        board_reveal_baseline=board_reveal_baseline,
+                        previous_board_reveals=previous_board_reveals,
+                        pending_board_reveals=pending_board_reveals,
+                        progress_callback=progress_callback,
+                    )
+                if final_sweep_events:
+                    snapshot_path = None
+                    if snapshots_path is not None:
+                        snapshot_path = str(
+                            save_annotated_log_event_snapshot(
+                                frame,
+                                roi_config,
+                                ocr_backend,
+                                snapshots_path,
+                                timestamp_sec=sample.timestamp_sec,
+                            )
+                        )
+                    change_events.append(
+                        SmokeChangeEvent(
+                            timestamp_sec=sample.timestamp_sec,
+                            new_events=[event.model_dump(mode="json") for event in final_sweep_events],
+                            left_counter=runtime_state.last_left_counter,
+                            right_counter=runtime_state.last_right_counter,
+                            snapshot_path=snapshot_path,
+                        )
+                    )
+                    _emit_progress(
+                        progress_callback,
+                        f"[events] {sample.timestamp_sec:.3f}s emitted {len(final_sweep_events)} new event(s) "
+                        f"(clues=0, guesses={len(final_sweep_events)})",
+                    )
+                    _close_active_clue_window_from_new_events(
+                        runtime_state,
+                        final_sweep_events,
+                        timestamp_sec=sample.timestamp_sec,
+                    )
                 stop_reason = "counter_zero"
+                runtime_state.counter_stop_diagnostics.append(
+                    _counter_stop_diagnostic(
+                        runtime_state,
+                        timestamp_sec=sample.timestamp_sec,
+                    )
+                )
                 _emit_progress(progress_callback, f"[stop] counter_zero at {sample.timestamp_sec:.3f}s")
                 should_stop = True
                 break
@@ -632,6 +733,8 @@ def smoke_parse_game_cycle(
         roster=roster or candidate_roster,
         board_words=[] if (board_state or candidate_board_state) is None else (board_state or candidate_board_state).words,
         change_events=change_events,
+        clue_candidate_diagnostics=runtime_state.clue_candidate_diagnostics,
+        counter_stop_diagnostics=runtime_state.counter_stop_diagnostics,
         first_frame_snapshot_path=first_frame_snapshot_path,
         first_preready_snapshot_path=first_preready_snapshot_path,
         roi_probe_overlay_path=roi_probe_artifacts.overlay_path,
@@ -643,6 +746,235 @@ def smoke_parse_game_cycle(
 def _emit_progress(callback: Callable[[str], None] | None, message: str) -> None:
     if callback is not None:
         callback(message)
+
+
+def _prime_runtime_state_from_seeded_history(
+    runtime_state: SmokeRuntimeState,
+    seeded_history: list[ClueEvent | GuessEvent],
+) -> None:
+    for event in sorted(seeded_history, key=lambda item: (item.timestamp_sec, item.sequence_index)):
+        runtime_state.history.append(event)
+        if isinstance(event, ClueEvent):
+            _update_active_clue_window(
+                runtime_state,
+                source="seed",
+                events=[event],
+                timestamp_sec=event.timestamp_sec,
+            )
+            continue
+        _close_active_clue_window_from_new_events(
+            runtime_state,
+            [event],
+            timestamp_sec=event.timestamp_sec,
+        )
+
+    active_window = runtime_state.active_clue_window
+    if active_window is None:
+        return
+    if _active_window_has_unresolved_guesses(runtime_state.history, active_window):
+        return
+
+    runtime_state.recently_closed_clue = RecentlyClosedClue(
+        clue_text=active_window.clue_text,
+        clue_count=active_window.clue_count,
+        team_color=active_window.team_color,
+        closed_at_ts=active_window.last_seen_ts,
+        confidence=active_window.confidence,
+        sources=set(active_window.sources),
+    )
+    runtime_state.active_clue_window = None
+
+
+def _should_relax_endgame_reveal_scan(
+    runtime_state: SmokeRuntimeState,
+    *,
+    frame_phase: str,
+) -> bool:
+    if frame_phase not in {"operatives_guessing", "guess_confirm"}:
+        return False
+    if not _active_window_has_unresolved_guesses(runtime_state.history, runtime_state.active_clue_window):
+        return False
+    counter_values = [
+        value
+        for value in (runtime_state.last_left_counter, runtime_state.last_right_counter)
+        if value is not None
+    ]
+    if any(value <= 2 for value in counter_values):
+        return True
+    return runtime_state.left_counter_state.zero_streak > 0 or runtime_state.right_counter_state.zero_streak > 0
+
+
+def _attempt_final_counter_zero_guess_recovery(
+    *,
+    frame: np.ndarray,
+    vod_source: VodSource,
+    vod_url: str,
+    roi_config: ROIConfig,
+    ocr_backend: OCRBackend,
+    roster: list[PlayerRosterEntry],
+    board_state,
+    runtime_state: SmokeRuntimeState,
+    banner_observation: BannerObservation,
+    timestamp_sec: float,
+    board_reveal_baseline: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]],
+    previous_board_reveals: dict[tuple[int, int], CardColor | None],
+    pending_board_reveals: dict[tuple[int, int], tuple[CardColor, int]],
+    progress_callback: Callable[[str], None] | None = None,
+) -> tuple[list[GuessEvent], dict[tuple[int, int], CardColor | None], dict[tuple[int, int], tuple[CardColor, int]]]:
+    recovery_window = _resolve_final_recovery_window(runtime_state, timestamp_sec=timestamp_sec)
+    if not _active_window_has_unresolved_guesses(runtime_state.history, recovery_window):
+        return [], previous_board_reveals, pending_board_reveals
+
+    _emit_progress(progress_callback, f"[final-sweep] counter_zero recovery at {timestamp_sec:.3f}s")
+    active_window = recovery_window
+    if active_window is None:
+        return [], previous_board_reveals, pending_board_reveals
+
+    word_to_key = {cell.word: (cell.row, cell.col) for cell in board_state.cells}
+    attached_guesses = _active_window_attached_guesses(runtime_state.history, active_window)
+    neutral_attached_words = {
+        guess.word
+        for guess in attached_guesses
+        if guess.card_color is CardColor.NEUTRAL
+    }
+    unresolved_keys = {
+        key
+        for word, key in word_to_key.items()
+        if previous_board_reveals.get(key) is None or word in neutral_attached_words
+    }
+    if not unresolved_keys:
+        return [], previous_board_reveals, pending_board_reveals
+
+    scan_start_sec = max(0.0, timestamp_sec - 10.0)
+    scan_duration_sec = max(0.001, (timestamp_sec - scan_start_sec) + 0.001)
+    scan_frames = [
+        (sample.timestamp_sec, sample.frame_bgr)
+        for sample in vod_source.iter_window_frames(vod_url, scan_start_sec, scan_duration_sec, 2.0)
+    ]
+    if not scan_frames or abs(scan_frames[-1][0] - timestamp_sec) > 1e-6:
+        scan_frames.append((timestamp_sec, frame))
+
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+    for scan_timestamp_sec, scan_frame in scan_frames:
+        scan_top_banner_text = parse_top_banner_text(scan_frame, roi_config, ocr_backend)
+        scan_clue_banner_text, scan_clue_banner_count = _parse_center_clue_banner(
+            scan_frame,
+            roi_config=roi_config,
+            ocr_backend=ocr_backend,
+        )
+        scan_banner_observation = BannerObservation(
+            timestamp_sec=scan_timestamp_sec,
+            top_banner_text=scan_top_banner_text,
+            clue_text=scan_clue_banner_text,
+            clue_count=scan_clue_banner_count,
+        )
+
+        visible_events = parse_game_log(
+            scan_frame,
+            roi_config,
+            ocr_backend,
+            roster,
+            board_state,
+            timestamp_sec=scan_timestamp_sec,
+        )
+        visible_events = _focus_visible_events_on_latest_turn(visible_events)
+        visible_events = _refine_visible_events_from_banner(
+            visible_events,
+            top_banner_text=scan_top_banner_text,
+            roster=roster,
+            clue_banner_text=scan_clue_banner_text,
+            clue_banner_count=scan_clue_banner_count,
+        )
+        visible_events = _filter_visible_log_events_for_runtime(
+            runtime_state,
+            visible_events,
+            banner_observation=scan_banner_observation,
+        )
+        _, visible_events = _split_visible_clue_and_trailing_events(visible_events)
+        for event in visible_events:
+            if not isinstance(event, GuessEvent):
+                continue
+            key = word_to_key.get(event.word)
+            if key is None or key not in unresolved_keys:
+                continue
+            _record_final_recovery_vote(vote_state, key=key, event=event, source="visible_log")
+
+        board_candidates = _detect_board_reveal_guess_candidates(
+            scan_frame,
+            roi_config=roi_config,
+            board_state=board_state,
+            baseline=board_reveal_baseline,
+            previous_reveals=previous_board_reveals,
+            history=runtime_state.history,
+            timestamp_sec=scan_timestamp_sec,
+            unresolved_keys=unresolved_keys,
+        )
+        for key, event in board_candidates.items():
+            _record_final_recovery_vote(vote_state, key=key, event=event, source="board")
+
+    target_count = _active_window_recovery_target_count(runtime_state.history, active_window)
+    final_guess_events = _finalize_final_recovery_votes(
+        vote_state,
+        target_count=target_count,
+        preferred_team_color=active_window.team_color,
+    )
+    if not final_guess_events:
+        return [], previous_board_reveals, pending_board_reveals
+
+    runtime_state.history, _, _ = _append_new_visible_events(
+        runtime_state.history,
+        [],
+        final_guess_events,
+    )
+    return final_guess_events, previous_board_reveals, pending_board_reveals
+
+
+def _resolve_final_recovery_window(
+    runtime_state: SmokeRuntimeState,
+    *,
+    timestamp_sec: float,
+) -> ActiveClueWindow | None:
+    if runtime_state.active_clue_window is not None:
+        return runtime_state.active_clue_window
+
+    recently_closed = runtime_state.recently_closed_clue
+    if recently_closed is None or recently_closed.team_color is None:
+        return None
+    if timestamp_sec - recently_closed.closed_at_ts > 45.0:
+        return None
+
+    return ActiveClueWindow(
+        clue_text=recently_closed.clue_text,
+        clue_count=recently_closed.clue_count,
+        team_color=recently_closed.team_color,
+        first_seen_ts=recently_closed.closed_at_ts,
+        last_seen_ts=recently_closed.closed_at_ts,
+        confidence=recently_closed.confidence,
+        sources=set(recently_closed.sources),
+    )
+
+
+def _record_final_recovery_vote(
+    vote_state: dict[tuple[int, int], dict[str, object]],
+    *,
+    key: tuple[int, int],
+    event: GuessEvent,
+    source: str,
+) -> None:
+    _shared_record_final_recovery_vote(vote_state, key=key, event=event, source=source)
+
+
+def _finalize_final_recovery_votes(
+    vote_state: dict[tuple[int, int], dict[str, object]],
+    *,
+    target_count: int,
+    preferred_team_color: TeamColor | None = None,
+) -> list[GuessEvent]:
+    return _shared_finalize_final_recovery_votes(
+        vote_state,
+        target_count=target_count,
+        preferred_team_color=preferred_team_color,
+    )
 
 
 def _save_snapshot(
@@ -672,13 +1004,20 @@ def _update_counter_runtime_state(
 
     previous_stable_value = counter_state.stable_value
     if value == 0:
+        raw_text = (observation.raw_text or "").strip()
+        contradictory_nonzero_text = any(character in "123456789" for character in raw_text)
+        if contradictory_nonzero_text and not supporting_end_signal:
+            counter_state.zero_streak = 0
+            counter_state.confirmed_zero = False
+            return previous_stable_value
         counter_state.zero_streak += 1
         strong_zero = (
-            observation.raw_text.strip() == "0"
+            raw_text == "0"
             and observation.confidence >= 0.985
             and (observation.variant_name or "") in {"raw", "grayscale_upscale"}
         )
-        zero_confirmed = supporting_end_signal or counter_state.zero_streak >= 2 or (
+        required_streak = 3 if (observation.variant_name or "") not in {"raw", "grayscale_upscale"} else 2
+        zero_confirmed = supporting_end_signal or (raw_text == "0" and counter_state.zero_streak >= required_streak) or (
             strong_zero and (previous_stable_value in {None, 0, 1})
         )
         counter_state.confirmed_zero = zero_confirmed
@@ -691,3 +1030,28 @@ def _update_counter_runtime_state(
     counter_state.confirmed_zero = False
     counter_state.stable_value = value
     return value
+
+
+def _counter_stop_diagnostic(
+    runtime_state: SmokeRuntimeState,
+    *,
+    timestamp_sec: float,
+) -> dict[str, object]:
+    return {
+        "timestamp_sec": timestamp_sec,
+        "left": _counter_state_diagnostic(runtime_state.left_counter_state),
+        "right": _counter_state_diagnostic(runtime_state.right_counter_state),
+    }
+
+
+def _counter_state_diagnostic(counter_state: CounterRuntimeState) -> dict[str, object]:
+    observation = counter_state.last_observation
+    return {
+        "value": None if observation is None else observation.value,
+        "raw_text": None if observation is None else observation.raw_text,
+        "confidence": None if observation is None else observation.confidence,
+        "variant_name": None if observation is None else observation.variant_name,
+        "stable_value": counter_state.stable_value,
+        "zero_streak": counter_state.zero_streak,
+        "confirmed_zero": counter_state.confirmed_zero,
+    }

@@ -22,6 +22,10 @@ class VodSourceError(RuntimeError):
     """Raised when a VOD frame window cannot be decoded."""
 
 
+class _RetryWithoutHardwareDecode(RuntimeError):
+    """Raised internally when ffmpeg hardware decode should fall back to software."""
+
+
 @dataclass(frozen=True)
 class FrameSample:
     """A decoded frame from a requested VOD time window."""
@@ -51,6 +55,7 @@ class VodSource:
         self,
         *,
         ffmpeg_path: str | None = None,
+        ffmpeg_hwaccel: str | None = None,
         stream_quality: str = "best",
         stream_session_factory: StreamSessionFactory | None = None,
         popen_factory: PopenFactory = subprocess.Popen,
@@ -59,6 +64,7 @@ class VodSource:
     ) -> None:
         settings = get_settings()
         self.ffmpeg_path = ffmpeg_path or settings.ffmpeg_path
+        self.ffmpeg_hwaccel = ffmpeg_hwaccel if ffmpeg_hwaccel is not None else settings.ffmpeg_hwaccel
         self.stream_quality = stream_quality
         self.stream_session_factory = stream_session_factory or _default_stream_session_factory
         self.popen_factory = popen_factory
@@ -81,45 +87,75 @@ class VodSource:
         if fps <= 0:
             raise ValueError("fps must be > 0")
 
-        local_path = Path(vod_url)
-        if local_path.exists():
+        input_source, use_seekable_input, stream = self._resolve_input_source(vod_url)
+        if input_source is not None and Path(vod_url).exists():
             yield from self._iter_frames_from_input_source(
-                input_source=str(local_path),
+                input_source=input_source,
                 start_sec=start_sec,
                 duration_sec=duration_sec,
                 fps=fps,
-                use_seekable_input=True,
+                use_seekable_input=use_seekable_input,
             )
             return
 
-        session = self.stream_session_factory()
-        available_streams = self._get_streams(session, vod_url)
-        stream = available_streams.get(self.stream_quality)
-        if stream is None:
-            raise VodSourceError(
-                f"Requested stream quality {self.stream_quality!r} is not available for {vod_url!r}"
-            )
-
-        input_source = getattr(stream, "url", None)
-        stream_handle: BinaryIO | None = None
-        feed_thread: threading.Thread | None = None
-
-        command = self._build_ffmpeg_command(
-            input_source="pipe:0" if input_source is None else str(input_source),
-            start_sec=start_sec,
-            duration_sec=duration_sec,
-            fps=fps,
-            use_seekable_input=input_source is not None,
-        )
-
         yield from self._iter_frames_from_input_source(
-            input_source=str(input_source) if input_source is not None else None,
+            input_source=input_source,
             start_sec=start_sec,
             duration_sec=duration_sec,
             fps=fps,
-            use_seekable_input=input_source is not None,
-            stream=stream if input_source is None else None,
+            use_seekable_input=use_seekable_input,
+            stream=stream,
         )
+
+    def export_frame(
+        self,
+        vod_url: str,
+        timestamp_sec: float,
+        output_path: str | Path,
+        *,
+        image_format: str = "png",
+        jpeg_quality: int = 2,
+    ) -> Path:
+        """Export one high-quality still frame from a seekable VOD source."""
+
+        if timestamp_sec < 0:
+            raise ValueError("timestamp_sec must be >= 0")
+        normalized_format = image_format.strip().lower()
+        if normalized_format not in {"png", "jpg", "jpeg"}:
+            raise ValueError("image_format must be one of: png, jpg, jpeg")
+        if not 1 <= jpeg_quality <= 31:
+            raise ValueError("jpeg_quality must be between 1 and 31")
+
+        input_source, use_seekable_input, stream = self._resolve_input_source(vod_url)
+        if not use_seekable_input or input_source is None or stream is not None:
+            raise VodSourceError("Frame export requires a seekable input source; cache the VOD locally first")
+
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+
+        enable_hwaccel = self._should_use_hardware_decode(
+            input_source=input_source,
+            use_seekable_input=use_seekable_input,
+        )
+        try:
+            self._run_ffmpeg_export(
+                input_source=input_source,
+                timestamp_sec=timestamp_sec,
+                output_path=output_file,
+                image_format=normalized_format,
+                jpeg_quality=jpeg_quality,
+                enable_hwaccel=enable_hwaccel,
+            )
+        except _RetryWithoutHardwareDecode:
+            self._run_ffmpeg_export(
+                input_source=input_source,
+                timestamp_sec=timestamp_sec,
+                output_path=output_file,
+                image_format=normalized_format,
+                jpeg_quality=jpeg_quality,
+                enable_hwaccel=False,
+            )
+        return output_file
 
     def _iter_frames_from_input_source(
         self,
@@ -131,6 +167,51 @@ class VodSource:
         use_seekable_input: bool,
         stream: SupportsOpen | None = None,
     ) -> Iterator[FrameSample]:
+        enable_hwaccel = self._should_use_hardware_decode(
+            input_source=input_source,
+            use_seekable_input=use_seekable_input,
+        )
+        try:
+            stdout_data = self._decode_window_to_bytes(
+                input_source=input_source,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                fps=fps,
+                use_seekable_input=use_seekable_input,
+                stream=stream,
+                enable_hwaccel=enable_hwaccel,
+            )
+        except _RetryWithoutHardwareDecode:
+            stdout_data = self._decode_window_to_bytes(
+                input_source=input_source,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                fps=fps,
+                use_seekable_input=use_seekable_input,
+                stream=stream,
+                enable_hwaccel=False,
+            )
+
+        for index, frame_bytes in enumerate(self._extract_jpeg_frames(stdout_data)):
+            frame_rgb = Image.open(io.BytesIO(frame_bytes)).convert("RGB")
+            frame_bgr = np.asarray(frame_rgb)[:, :, ::-1].copy()
+            yield FrameSample(
+                timestamp_sec=start_sec + (index / fps),
+                frame_bgr=frame_bgr,
+                frame_index_in_window=index,
+            )
+
+    def _decode_window_to_bytes(
+        self,
+        *,
+        input_source: str | None,
+        start_sec: float,
+        duration_sec: float,
+        fps: float,
+        use_seekable_input: bool,
+        stream: SupportsOpen | None,
+        enable_hwaccel: bool,
+    ) -> bytes:
         stream_handle: BinaryIO | None = None
         feed_thread: threading.Thread | None = None
 
@@ -140,6 +221,7 @@ class VodSource:
             duration_sec=duration_sec,
             fps=fps,
             use_seekable_input=use_seekable_input,
+            enable_hwaccel=enable_hwaccel,
         )
 
         process = self.popen_factory(
@@ -170,18 +252,13 @@ class VodSource:
                 feed_thread.join(timeout=self.process_timeout_sec)
 
             if process.returncode not in (0, None):
+                stderr_text = stderr_data.decode("utf-8", errors="replace")
+                if enable_hwaccel:
+                    raise _RetryWithoutHardwareDecode(stderr_text)
                 raise VodSourceError(
-                    f"ffmpeg exited with status {process.returncode}: {stderr_data.decode('utf-8', errors='replace')}"
+                    f"ffmpeg exited with status {process.returncode}: {stderr_text}"
                 )
-
-            for index, frame_bytes in enumerate(self._extract_jpeg_frames(stdout_data)):
-                frame_rgb = Image.open(io.BytesIO(frame_bytes)).convert("RGB")
-                frame_bgr = np.asarray(frame_rgb)[:, :, ::-1].copy()
-                yield FrameSample(
-                    timestamp_sec=start_sec + (index / fps),
-                    frame_bgr=frame_bgr,
-                    frame_index_in_window=index,
-                )
+            return stdout_data
         except subprocess.TimeoutExpired as exc:
             process.kill()
             raise VodSourceError("ffmpeg window decode timed out") from exc
@@ -205,8 +282,11 @@ class VodSource:
         duration_sec: float,
         fps: float,
         use_seekable_input: bool,
+        enable_hwaccel: bool,
     ) -> list[str]:
         base_command = [self.ffmpeg_path, "-hide_banner", "-loglevel", "error"]
+        if enable_hwaccel and self.ffmpeg_hwaccel is not None:
+            base_command.extend(["-hwaccel", self.ffmpeg_hwaccel])
         if use_seekable_input:
             base_command.extend(["-ss", f"{start_sec:.3f}"])
         base_command.extend(["-i", input_source])
@@ -226,6 +306,106 @@ class VodSource:
             ]
         )
         return base_command
+
+    def _build_ffmpeg_export_command(
+        self,
+        *,
+        input_source: str,
+        timestamp_sec: float,
+        output_path: Path,
+        image_format: str,
+        jpeg_quality: int,
+        enable_hwaccel: bool,
+    ) -> list[str]:
+        base_command = [self.ffmpeg_path, "-hide_banner", "-loglevel", "error"]
+        if enable_hwaccel and self.ffmpeg_hwaccel is not None:
+            base_command.extend(["-hwaccel", self.ffmpeg_hwaccel])
+        base_command.extend(
+            [
+                "-ss",
+                f"{timestamp_sec:.3f}",
+                "-i",
+                input_source,
+                "-frames:v",
+                "1",
+            ]
+        )
+        if image_format in {"jpg", "jpeg"}:
+            base_command.extend(["-q:v", str(jpeg_quality)])
+        base_command.extend(["-y", str(output_path)])
+        return base_command
+
+    def _resolve_input_source(
+        self,
+        vod_url: str,
+    ) -> tuple[str | None, bool, SupportsOpen | None]:
+        local_path = Path(vod_url)
+        if local_path.exists():
+            return (str(local_path), True, None)
+
+        session = self.stream_session_factory()
+        available_streams = self._get_streams(session, vod_url)
+        stream = available_streams.get(self.stream_quality)
+        if stream is None:
+            raise VodSourceError(
+                f"Requested stream quality {self.stream_quality!r} is not available for {vod_url!r}"
+            )
+
+        input_source = getattr(stream, "url", None)
+        if input_source is not None:
+            return (str(input_source), True, None)
+        return (None, False, stream)
+
+    def _run_ffmpeg_export(
+        self,
+        *,
+        input_source: str,
+        timestamp_sec: float,
+        output_path: Path,
+        image_format: str,
+        jpeg_quality: int,
+        enable_hwaccel: bool,
+    ) -> None:
+        command = self._build_ffmpeg_export_command(
+            input_source=input_source,
+            timestamp_sec=timestamp_sec,
+            output_path=output_path,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            enable_hwaccel=enable_hwaccel,
+        )
+        process = self.popen_factory(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _, stderr_data = process.communicate(timeout=self.process_timeout_sec)
+            if process.returncode not in (0, None):
+                stderr_text = stderr_data.decode("utf-8", errors="replace")
+                if enable_hwaccel:
+                    raise _RetryWithoutHardwareDecode(stderr_text)
+                raise VodSourceError(
+                    f"ffmpeg exited with status {process.returncode}: {stderr_text}"
+                )
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            raise VodSourceError("ffmpeg frame export timed out") from exc
+        finally:
+            if process.stdout is not None and not process.stdout.closed:
+                process.stdout.close()
+            if process.stderr is not None and not process.stderr.closed:
+                process.stderr.close()
+            if process.poll() is None:
+                process.kill()
+
+    def _should_use_hardware_decode(
+        self,
+        *,
+        input_source: str | None,
+        use_seekable_input: bool,
+    ) -> bool:
+        return bool(self.ffmpeg_hwaccel) and use_seekable_input and input_source is not None
 
     def _get_streams(self, session: object, vod_url: str) -> Mapping[str, SupportsOpen]:
         streams = getattr(session, "streams")(vod_url)

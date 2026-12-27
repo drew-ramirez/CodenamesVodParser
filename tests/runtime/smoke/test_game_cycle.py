@@ -4,9 +4,16 @@ from pathlib import Path
 
 from app.parsers.gamelog import ClueEvent, GuessEvent
 from app.runtime.smoke.cycle.clue_window import (
+    _close_active_clue_window_from_new_events,
     _observe_clue_candidate,
     _observe_pending_assassin_guess,
     _update_active_clue_window,
+)
+from app.runtime.smoke.cycle.runner import (
+    _attempt_final_counter_zero_guess_recovery,
+    _finalize_final_recovery_votes,
+    _record_final_recovery_vote,
+    _update_counter_runtime_state,
 )
 from app.runtime.smoke.cycle.history_merge import _should_replace_locked_board_state
 from app.runtime.smoke.cycle.visible_log import (
@@ -14,7 +21,7 @@ from app.runtime.smoke.cycle.visible_log import (
     _filter_visible_log_events_for_runtime,
     _should_probe_visible_log_from_state,
 )
-from app.runtime.smoke.runtime_models import ActiveClueWindow, BannerObservation, SmokeRuntimeState
+from app.runtime.smoke.runtime_models import ActiveClueWindow, BannerObservation, CounterRuntimeState, RecentlyClosedClue, SmokeRuntimeState
 from tests.support.smoke import (
     FakeVodSource,
     SequencedOCRBackend,
@@ -23,9 +30,40 @@ from tests.support.smoke import (
     make_roi_config,
 )
 from app.cli.smoke import smoke_parse_game_cycle
-from app.core.models import BoardCell, BoardState, CardColor, ImageBoundingBox, OCRDetection, TeamColor
+from app.core.models import BoardCell, BoardState, CardColor, ImageBoundingBox, OCRDetection, PlayerRole, PlayerRosterEntry, TeamColor
 from app.infra.vod_source import FrameSample
 from app.vision.detection.frame_detectors import CounterObservation
+
+
+def _make_runtime_backend() -> SequencedOCRBackend:
+    return SequencedOCRBackend(
+        {
+            "blue:operative:in_game": [
+                OCRDetection(text="Drew", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=70, bottom=40))
+            ],
+            "blue:spymaster:in_game": [
+                OCRDetection(text="ty", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=40, bottom=40))
+            ],
+            "red:operative:in_game": [
+                OCRDetection(text="near", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=60, bottom=40))
+            ],
+            "red:spymaster:in_game": [
+                OCRDetection(text="shadowsn", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=90, bottom=40))
+            ],
+            **make_board_responses("RAIL"),
+        }
+    )
+
+
+def _make_in_game_frames() -> list[FrameSample]:
+    frames = [
+        FrameSample(timestamp_sec=0.0, frame_bgr=make_frame(60), frame_index_in_window=0),
+        FrameSample(timestamp_sec=1.0, frame_bgr=make_frame(80), frame_index_in_window=1),
+        FrameSample(timestamp_sec=2.0, frame_bgr=make_frame(80), frame_index_in_window=2),
+    ]
+    for frame in frames:
+        frame.frame_bgr[60:492, 180:780] = 120
+    return frames
 
 
 def test_smoke_parse_game_cycle_stops_on_winner_banner_and_emits_log_changes() -> None:
@@ -650,6 +688,54 @@ def test_counter_zero_does_not_stop_on_single_bad_read(monkeypatch) -> None:
     assert result.game_record is not None
 
 
+def test_contradictory_raw_text_2_does_not_confirm_zero() -> None:
+    counter_state = CounterRuntimeState(stable_value=2)
+
+    first = _update_counter_runtime_state(
+        counter_state,
+        CounterObservation(value=0, confidence=0.99, raw_text="2", variant_name="bright_text_mask", score=4.0),
+        supporting_end_signal=False,
+    )
+    second = _update_counter_runtime_state(
+        counter_state,
+        CounterObservation(value=0, confidence=0.99, raw_text="2", variant_name="bright_text_mask", score=4.0),
+        supporting_end_signal=False,
+    )
+
+    assert first == 2
+    assert second == 2
+    assert counter_state.stable_value == 2
+    assert counter_state.zero_streak == 0
+    assert counter_state.confirmed_zero is False
+
+
+def test_real_zero_raw_text_0_still_confirms_after_required_streak() -> None:
+    counter_state = CounterRuntimeState(stable_value=2)
+
+    first = _update_counter_runtime_state(
+        counter_state,
+        CounterObservation(value=0, confidence=0.97, raw_text="0", variant_name="bright_text_mask", score=4.0),
+        supporting_end_signal=False,
+    )
+    second = _update_counter_runtime_state(
+        counter_state,
+        CounterObservation(value=0, confidence=0.97, raw_text="0", variant_name="bright_text_mask", score=4.0),
+        supporting_end_signal=False,
+    )
+    third = _update_counter_runtime_state(
+        counter_state,
+        CounterObservation(value=0, confidence=0.97, raw_text="0", variant_name="bright_text_mask", score=4.0),
+        supporting_end_signal=False,
+    )
+
+    assert first == 2
+    assert second == 2
+    assert third == 0
+    assert counter_state.stable_value == 0
+    assert counter_state.zero_streak == 3
+    assert counter_state.confirmed_zero is True
+
+
 def test_banner_candidate_requires_repeat_before_promotion_after_first_turn() -> None:
     state = SmokeRuntimeState(
         history=[
@@ -820,6 +906,59 @@ def test_first_clean_visible_log_clue_promotes_on_single_strong_frame() -> None:
     assert promoted.clue_text == "WOMEN"
 
 
+def test_later_clean_visible_log_clue_promotes_on_single_strong_frame_after_old_turn_ages_out() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.RED,
+                spymaster_name="Cherry",
+                clue_text="WOMEN",
+                clue_count="3",
+                timestamp_sec=72.0,
+                sequence_index=0,
+                confidence=0.97,
+            )
+        ]
+    )
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="WOMEN",
+        clue_count="3",
+        team_color=TeamColor.RED,
+        first_seen_ts=72.0,
+        last_seen_ts=120.0,
+        confidence=0.97,
+        sources={"banner", "visible_log"},
+    )
+    candidate = ClueEvent(
+        team_color=TeamColor.BLUE,
+        spymaster_name="ty",
+        clue_text="IRELAND",
+        clue_count="2",
+        timestamp_sec=239.0,
+        sequence_index=0,
+        confidence=0.92,
+    )
+
+    promoted = _observe_clue_candidate(
+        state,
+        candidate,
+        source="visible_log",
+        frame_phase="between_turns",
+        banner_observation=BannerObservation(
+            timestamp_sec=239.0,
+            top_banner_text="WAIT FOR YOUR TURN",
+            clue_text=None,
+            clue_count=None,
+        ),
+        timestamp_sec=239.0,
+        saw_same_frame_guesses=False,
+    )
+
+    assert promoted is not None
+    assert promoted.clue_text == "IRELAND"
+    assert promoted.clue_count == "2"
+
+
 def test_low_confidence_visible_log_clue_with_same_frame_guesses_stays_uncommitted() -> None:
     state = SmokeRuntimeState()
     candidate = ClueEvent(
@@ -865,6 +1004,64 @@ def test_low_confidence_visible_log_clue_with_same_frame_guesses_stays_uncommitt
     assert first is None
     assert second is None
     assert state.pending_clue is not None
+
+
+def test_rejected_clue_candidate_records_diagnostic() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.RED,
+                spymaster_name="Cherry",
+                clue_text="WOMEN",
+                clue_count="3",
+                timestamp_sec=62.0,
+                sequence_index=0,
+                confidence=0.97,
+            )
+        ]
+    )
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="WOMEN",
+        clue_count="3",
+        team_color=TeamColor.RED,
+        first_seen_ts=62.0,
+        last_seen_ts=120.0,
+        confidence=0.97,
+        sources={"banner", "visible_log"},
+    )
+    candidate = ClueEvent(
+        team_color=TeamColor.BLUE,
+        spymaster_name="luke",
+        clue_text="IRELAND",
+        clue_count="2",
+        timestamp_sec=124.0,
+        sequence_index=0,
+        confidence=0.93,
+    )
+
+    promoted = _observe_clue_candidate(
+        state,
+        candidate,
+        source="visible_log",
+        frame_phase="operatives_guessing",
+        banner_observation=BannerObservation(
+            timestamp_sec=124.0,
+            top_banner_text="TAP ON CARDS YOU THINK MATCH THE CLUE",
+            clue_text="IRELAND",
+            clue_count="2",
+        ),
+        timestamp_sec=124.0,
+        saw_same_frame_guesses=False,
+    )
+
+    assert promoted is None
+    assert state.clue_candidate_diagnostics
+    diagnostic = state.clue_candidate_diagnostics[-1]
+    assert diagnostic["clue_text"] == "IRELAND"
+    assert diagnostic["open_new_turn_rejected"] is True
+    assert diagnostic["promotion_rejected"] is False
+    assert diagnostic["active_clue_signature"] == ["WOMEN", "3"]
+    assert diagnostic["strict_signature_frames"] == 1
 
 
 def test_black_guess_becomes_pending_not_stop_on_first_frame() -> None:
@@ -928,6 +1125,1302 @@ def test_black_guess_confirms_after_repeated_high_confidence_evidence() -> None:
     assert first is None
     assert second is not None
     assert second.word == "ASSASSIN"
+
+
+def test_smoke_parse_game_cycle_records_counter_zero_diagnostic(monkeypatch) -> None:
+    frames = [
+        FrameSample(timestamp_sec=0.0, frame_bgr=make_frame(60), frame_index_in_window=0),
+        FrameSample(timestamp_sec=1.0, frame_bgr=make_frame(60), frame_index_in_window=1),
+        FrameSample(timestamp_sec=2.0, frame_bgr=make_frame(60), frame_index_in_window=2),
+    ]
+    for frame in frames:
+        frame.frame_bgr[60:492, 180:780] = 120
+    vod_source = FakeVodSource(frames)
+    backend = SequencedOCRBackend(
+        {
+            "blue:operative:in_game": [
+                OCRDetection(text="Drew", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=70, bottom=40))
+            ],
+            "blue:spymaster:in_game": [
+                OCRDetection(text="ty", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=40, bottom=40))
+            ],
+            "red:operative:in_game": [
+                OCRDetection(text="near", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=60, bottom=40))
+            ],
+            "red:spymaster:in_game": [
+                OCRDetection(text="shadowsn", confidence=0.95, box=ImageBoundingBox(left=20, top=20, right=90, bottom=40))
+            ],
+            **make_board_responses("ANTARCTICA"),
+        }
+    )
+
+    observations = iter(
+        [
+            (
+                CounterObservation(value=1, confidence=0.95, raw_text="1", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+        ]
+    )
+
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_counter_observations", lambda *args, **kwargs: next(observations))
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_top_banner_text", lambda *args, **kwargs: "")
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner._parse_center_clue_banner", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_log", lambda *args, **kwargs: [])
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.has_play_next_game", lambda *args, **kwargs: False)
+
+    result = smoke_parse_game_cycle(
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+        start_sec=0.0,
+        duration_sec=3.0,
+        chunk_duration_sec=3.0,
+        roi_config=make_roi_config(),
+        ocr_backend=backend,
+        vod_id="2745360291",
+    )
+
+    assert result.stop_reason == "counter_zero"
+    assert result.counter_stop_diagnostics
+    diagnostic = result.counter_stop_diagnostics[-1]
+    assert diagnostic["timestamp_sec"] == 1.0
+    assert diagnostic["left"]["raw_text"] == "0"
+    assert diagnostic["left"]["confirmed_zero"] is True
+    assert diagnostic["left"]["zero_streak"] >= 1
+
+
+def test_final_counter_zero_recovery_aggregates_reveal_votes_across_frames() -> None:
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 0),
+        event=GuessEvent(
+            player_name="unknown",
+            word="RAIL",
+            card_color=CardColor.BLUE,
+            timestamp_sec=735.0,
+            sequence_index=5,
+            confidence=0.82,
+        ),
+        source="board",
+    )
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 1),
+        event=GuessEvent(
+            player_name="unknown",
+            word="THORN",
+            card_color=CardColor.BLUE,
+            timestamp_sec=737.0,
+            sequence_index=6,
+            confidence=0.8,
+        ),
+        source="board",
+    )
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 1),
+        event=GuessEvent(
+            player_name="unknown",
+            word="THORN",
+            card_color=CardColor.BLUE,
+            timestamp_sec=738.0,
+            sequence_index=6,
+            confidence=0.84,
+        ),
+        source="visible_log",
+    )
+
+    finalized = _finalize_final_recovery_votes(vote_state, target_count=2)
+
+    assert [event.word for event in finalized] == ["RAIL", "THORN"]
+    assert all(event.card_color is CardColor.BLUE for event in finalized)
+
+
+def test_final_recovery_prefers_repeated_blue_over_single_neutral_for_same_word() -> None:
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 0),
+        event=GuessEvent(
+            player_name="unknown",
+            word="RAIL",
+            card_color=CardColor.NEUTRAL,
+            timestamp_sec=734.0,
+            sequence_index=5,
+            confidence=0.62,
+        ),
+        source="board",
+    )
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 0),
+        event=GuessEvent(
+            player_name="unknown",
+            word="RAIL",
+            card_color=CardColor.BLUE,
+            timestamp_sec=735.0,
+            sequence_index=5,
+            confidence=0.78,
+        ),
+        source="board",
+    )
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 0),
+        event=GuessEvent(
+            player_name="unknown",
+            word="RAIL",
+            card_color=CardColor.BLUE,
+            timestamp_sec=736.0,
+            sequence_index=5,
+            confidence=0.81,
+        ),
+        source="visible_log",
+    )
+
+    finalized = _finalize_final_recovery_votes(
+        vote_state,
+        target_count=1,
+        preferred_team_color=TeamColor.BLUE,
+    )
+
+    assert len(finalized) == 1
+    assert finalized[0].word == "RAIL"
+    assert finalized[0].card_color is CardColor.BLUE
+
+
+def test_final_recovery_prefers_late_strong_blue_near_stop_over_older_neutral() -> None:
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+
+    for timestamp_sec in (741.0, 748.0, 756.0, 766.0):
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 1),
+            event=GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.NEUTRAL,
+                timestamp_sec=timestamp_sec,
+                sequence_index=6,
+                confidence=0.66,
+            ),
+            source="board",
+        )
+
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 1),
+        event=GuessEvent(
+            player_name="unknown",
+            word="THORN",
+            card_color=CardColor.BLUE,
+            timestamp_sec=767.0,
+            sequence_index=6,
+            confidence=0.917,
+        ),
+        source="board",
+    )
+    _record_final_recovery_vote(
+        vote_state,
+        key=(1, 1),
+        event=GuessEvent(
+            player_name="unknown",
+            word="THORN",
+            card_color=CardColor.BLUE,
+            timestamp_sec=767.5,
+            sequence_index=6,
+            confidence=0.892,
+        ),
+        source="board",
+    )
+
+    finalized = _finalize_final_recovery_votes(
+        vote_state,
+        target_count=1,
+        preferred_team_color=TeamColor.BLUE,
+    )
+
+    assert len(finalized) == 1
+    assert finalized[0].word == "THORN"
+    assert finalized[0].card_color is CardColor.BLUE
+
+
+def test_final_recovery_flips_thorn_like_word_from_long_neutral_run_to_late_blue() -> None:
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+
+    for timestamp_sec in range(741, 767):
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 1),
+            event=GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.NEUTRAL,
+                timestamp_sec=float(timestamp_sec),
+                sequence_index=6,
+                confidence=0.6556,
+            ),
+            source="board",
+        )
+
+    for timestamp_sec in (767.0, 768.0):
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 1),
+            event=GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.BLUE,
+                timestamp_sec=timestamp_sec,
+                sequence_index=6,
+                confidence=0.9034,
+            ),
+            source="board",
+        )
+
+    finalized = _finalize_final_recovery_votes(
+        vote_state,
+        target_count=1,
+        preferred_team_color=TeamColor.BLUE,
+    )
+
+    assert len(finalized) == 1
+    assert finalized[0].word == "THORN"
+    assert finalized[0].card_color is CardColor.BLUE
+
+
+def test_final_recovery_does_not_flip_without_recent_team_evidence() -> None:
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+
+    for timestamp_sec in (741.0, 742.0, 743.0, 744.0, 745.0):
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 1),
+            event=GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.BLUE,
+                timestamp_sec=timestamp_sec,
+                sequence_index=6,
+                confidence=0.91,
+            ),
+            source="board",
+        )
+
+    for timestamp_sec in (760.0, 761.0, 762.0, 763.0, 764.0, 765.0, 766.0, 767.0, 768.0, 769.0, 770.0, 771.0):
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 1),
+            event=GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.NEUTRAL,
+                timestamp_sec=timestamp_sec,
+                sequence_index=6,
+                confidence=0.66,
+            ),
+            source="board",
+        )
+
+    finalized = _finalize_final_recovery_votes(
+        vote_state,
+        target_count=1,
+        preferred_team_color=TeamColor.BLUE,
+    )
+
+    assert len(finalized) == 1
+    assert finalized[0].word == "THORN"
+    assert finalized[0].card_color is CardColor.NEUTRAL
+
+
+def test_final_recovery_prefers_active_team_color_over_enemy_reveals() -> None:
+    vote_state: dict[tuple[int, int], dict[str, object]] = {}
+
+    for timestamp_sec in (767.0, 767.5):
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 0),
+            event=GuessEvent(
+                player_name="unknown",
+                word="RAIL",
+                card_color=CardColor.BLUE,
+                timestamp_sec=timestamp_sec,
+                sequence_index=5,
+                confidence=0.89,
+            ),
+            source="board",
+        )
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 1),
+            event=GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.BLUE,
+                timestamp_sec=timestamp_sec,
+                sequence_index=6,
+                confidence=0.9,
+            ),
+            source="board",
+        )
+        _record_final_recovery_vote(
+            vote_state,
+            key=(1, 2),
+            event=GuessEvent(
+                player_name="unknown",
+                word="BRAIN",
+                card_color=CardColor.RED,
+                timestamp_sec=timestamp_sec,
+                sequence_index=7,
+                confidence=0.96,
+            ),
+            source="board",
+        )
+
+    finalized = _finalize_final_recovery_votes(
+        vote_state,
+        target_count=2,
+        preferred_team_color=TeamColor.BLUE,
+    )
+
+    assert [(event.word, event.card_color) for event in finalized] == [
+        ("RAIL", CardColor.BLUE),
+        ("THORN", CardColor.BLUE),
+    ]
+
+
+def test_final_recovery_runs_before_counter_zero_stop(monkeypatch) -> None:
+    vod_source = FakeVodSource(_make_in_game_frames())
+    candidate_calls: list[float] = []
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_top_banner_text",
+        lambda frame, roi_config, ocr_backend: "WAIT FOR YOUR TURN, ty IS GIVING A CLUE",
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._parse_center_clue_banner",
+        lambda frame, *, roi_config, ocr_backend: ("PENETRATE", "2"),
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_game_log",
+        lambda *args, **kwargs: [],
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._attempt_final_counter_zero_guess_recovery",
+        _attempt_final_counter_zero_guess_recovery,
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_candidates",
+        lambda frame, **kwargs: candidate_calls.append(kwargs["timestamp_sec"]) or {},
+    )
+
+    board_state = BoardState(
+        cells=[
+            BoardCell(
+                row=0,
+                col=0,
+                word="RAIL",
+                confidence=1.0,
+                box=ImageBoundingBox(left=0, top=0, right=10, bottom=10),
+            )
+        ]
+    )
+    runtime_state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="ty",
+                clue_text="PENETRATE",
+                clue_count="2",
+                timestamp_sec=0.0,
+                sequence_index=0,
+                confidence=0.99,
+            )
+        ],
+        active_clue_window=ActiveClueWindow(
+            clue_text="PENETRATE",
+            clue_count="2",
+            team_color=TeamColor.BLUE,
+            first_seen_ts=0.0,
+            last_seen_ts=1.0,
+            confidence=0.99,
+            sources={"test"},
+            emitted=True,
+        ),
+    )
+    frame = _make_in_game_frames()[1].frame_bgr
+
+    _attempt_final_counter_zero_guess_recovery(
+        frame=frame,
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+        roi_config=make_roi_config(),
+        ocr_backend=_make_runtime_backend(),
+        roster=[],
+        board_state=board_state,
+        runtime_state=runtime_state,
+        banner_observation=BannerObservation(
+            timestamp_sec=1.0,
+            top_banner_text="WAIT FOR YOUR TURN, ty IS GIVING A CLUE",
+            clue_text="PENETRATE",
+            clue_count="2",
+        ),
+        timestamp_sec=1.0,
+        board_reveal_baseline={(0, 0): (frame[0:1, 0:1].reshape(-1, 3).mean(axis=0), frame[0:1, 0:1].reshape(-1, 3).mean(axis=0))},
+        previous_board_reveals={(0, 0): None},
+        pending_board_reveals={},
+    )
+
+    assert 1.0 in candidate_calls
+
+
+def test_final_recovery_recovers_two_missing_guesses_before_stop(monkeypatch) -> None:
+    vod_source = FakeVodSource(_make_in_game_frames())
+    backend = _make_runtime_backend()
+
+    observations = iter(
+        [
+            (
+                CounterObservation(value=1, confidence=0.95, raw_text="1", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+        ]
+    )
+
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_counter_observations", lambda *args, **kwargs: next(observations))
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_top_banner_text",
+        lambda frame, roi_config, ocr_backend: "WAIT FOR YOUR TURN, ty IS GIVING A CLUE" if frame.mean() < 70 else "TAP TO CONFIRM YOUR CHOICE",
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._parse_center_clue_banner",
+        lambda frame, *, roi_config, ocr_backend: ("PENETRATE", "2") if frame.mean() < 70 else (None, None),
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_game_log",
+        lambda frame, roi_config, ocr_backend, roster, board_state, timestamp_sec: [
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="ty",
+                clue_text="PENETRATE",
+                clue_count="2",
+                timestamp_sec=timestamp_sec,
+                sequence_index=0,
+                confidence=0.99,
+            )
+        ]
+        if frame.mean() < 70
+        else [],
+    )
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.has_play_next_game", lambda *args, **kwargs: False)
+
+    def fake_detect_board_reveal_guess_candidates(frame, **kwargs):
+        timestamp_sec = kwargs["timestamp_sec"]
+        if timestamp_sec == 0.0:
+            return {
+                (1, 0): GuessEvent(
+                    player_name="unknown",
+                    word="RAIL",
+                    card_color=CardColor.NEUTRAL,
+                    timestamp_sec=timestamp_sec,
+                    sequence_index=5,
+                    confidence=0.62,
+                )
+            }
+        if timestamp_sec == 1.0:
+            return {
+                (1, 0): GuessEvent(
+                    player_name="unknown",
+                    word="RAIL",
+                    card_color=CardColor.BLUE,
+                    timestamp_sec=timestamp_sec,
+                    sequence_index=5,
+                    confidence=0.82,
+                ),
+                (1, 1): GuessEvent(
+                    player_name="unknown",
+                    word="THORN",
+                    card_color=CardColor.BLUE,
+                    timestamp_sec=timestamp_sec,
+                    sequence_index=6,
+                    confidence=0.84,
+                ),
+            }
+        return {}
+
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_candidates",
+        fake_detect_board_reveal_guess_candidates,
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_events",
+        lambda *args, **kwargs: ([], {}, {}),
+    )
+
+    result = smoke_parse_game_cycle(
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+        start_sec=0.0,
+        duration_sec=3.0,
+        chunk_duration_sec=3.0,
+        roi_config=make_roi_config(),
+        ocr_backend=backend,
+        vod_id="2745360291",
+    )
+
+    assert result.stop_reason == "counter_zero"
+    assert result.game_record is not None
+    assert result.game_record.winner_team is TeamColor.BLUE
+    assert len(result.game_record.turns) == 1
+    assert result.game_record.turns[0].clue_text == "PENETRATE"
+    assert [(guess.word, guess.card_color) for guess in result.game_record.turns[0].guesses] == [
+        ("RAIL", CardColor.BLUE),
+        ("THORN", CardColor.BLUE),
+    ]
+
+
+def test_no_false_final_guesses_when_recovery_finds_nothing(monkeypatch) -> None:
+    vod_source = FakeVodSource(_make_in_game_frames())
+    backend = _make_runtime_backend()
+
+    observations = iter(
+        [
+            (
+                CounterObservation(value=1, confidence=0.95, raw_text="1", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+        ]
+    )
+    parse_calls: list[float] = []
+
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_counter_observations", lambda *args, **kwargs: next(observations))
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_top_banner_text",
+        lambda frame, roi_config, ocr_backend: "WAIT FOR YOUR TURN, ty IS GIVING A CLUE" if frame.mean() < 70 else "TAP TO CONFIRM YOUR CHOICE",
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._parse_center_clue_banner",
+        lambda frame, *, roi_config, ocr_backend: ("PENETRATE", "2") if frame.mean() < 70 else (None, None),
+    )
+
+    def fake_parse_game_log(frame, roi_config, ocr_backend, roster, board_state, timestamp_sec):
+        del frame, roi_config, ocr_backend, roster, board_state
+        parse_calls.append(timestamp_sec)
+        if timestamp_sec == 0.0:
+            return [
+                ClueEvent(
+                    team_color=TeamColor.BLUE,
+                    spymaster_name="ty",
+                    clue_text="PENETRATE",
+                    clue_count="2",
+                    timestamp_sec=timestamp_sec,
+                    sequence_index=0,
+                    confidence=0.99,
+                )
+            ]
+        return []
+
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_log", fake_parse_game_log)
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.has_play_next_game", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_events",
+        lambda *args, **kwargs: ([], {}, {}),
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_candidates",
+        lambda frame, **kwargs: {},
+    )
+
+    result = smoke_parse_game_cycle(
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+        start_sec=0.0,
+        duration_sec=3.0,
+        chunk_duration_sec=3.0,
+        roi_config=make_roi_config(),
+        ocr_backend=backend,
+        vod_id="2745360291",
+    )
+
+    assert result.stop_reason == "counter_zero"
+    assert 1.0 in parse_calls
+    assert result.game_record is not None
+    assert len(result.game_record.turns) == 1
+    assert result.game_record.turns[0].guesses == []
+
+
+def test_seeded_inputs_bypass_live_roster_and_board_parsing(monkeypatch) -> None:
+    vod_source = FakeVodSource(_make_in_game_frames())
+    backend = _make_runtime_backend()
+    seeded_roster = [
+        PlayerRosterEntry(
+            player_name="drew",
+            display_name="Drew",
+            team_color=TeamColor.BLUE,
+            role=PlayerRole.OPERATIVE,
+            avatar_hash=None,
+        ),
+        PlayerRosterEntry(
+            player_name="ty",
+            display_name="ty",
+            team_color=TeamColor.BLUE,
+            role=PlayerRole.SPYMASTER,
+            avatar_hash=None,
+        ),
+        PlayerRosterEntry(
+            player_name="near",
+            display_name="near",
+            team_color=TeamColor.RED,
+            role=PlayerRole.OPERATIVE,
+            avatar_hash=None,
+        ),
+        PlayerRosterEntry(
+            player_name="shadowsn",
+            display_name="shadowsn",
+            team_color=TeamColor.RED,
+            role=PlayerRole.SPYMASTER,
+            avatar_hash=None,
+        ),
+    ]
+    seeded_board_words = [f"WORD{index}" for index in range(25)]
+
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_rosters",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("parse_rosters should not run for seeded input")),
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_board_words",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("parse_board_words should not run for seeded input")),
+    )
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_log", lambda *args, **kwargs: [])
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_top_banner_text", lambda *args, **kwargs: "")
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_game_counter_observations",
+        lambda *args, **kwargs: (
+            CounterObservation(value=None, confidence=0.0, raw_text=None, variant_name=None, score=0.0),
+            CounterObservation(value=None, confidence=0.0, raw_text=None, variant_name=None, score=0.0),
+        ),
+    )
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.has_play_next_game", lambda *args, **kwargs: False)
+
+    result = smoke_parse_game_cycle(
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+        start_sec=0.0,
+        duration_sec=3.0,
+        chunk_duration_sec=3.0,
+        roi_config=make_roi_config(),
+        ocr_backend=backend,
+        vod_id="2745360291",
+        seeded_roster=seeded_roster,
+        seeded_board_words=seeded_board_words,
+    )
+
+    assert result.stop_reason == "window_exhausted"
+    assert [entry.display_name for entry in result.roster] == [entry.display_name for entry in seeded_roster]
+    assert result.board_words == seeded_board_words
+    assert result.game_record is not None
+
+
+def test_seeded_history_keeps_active_clue_for_short_endgame_window(monkeypatch) -> None:
+    vod_source = FakeVodSource(_make_in_game_frames())
+    backend = _make_runtime_backend()
+    seeded_roster = [
+        PlayerRosterEntry(
+            player_name="drew",
+            display_name="Drew",
+            team_color=TeamColor.BLUE,
+            role=PlayerRole.OPERATIVE,
+            avatar_hash=None,
+        ),
+        PlayerRosterEntry(
+            player_name="ty",
+            display_name="ty",
+            team_color=TeamColor.BLUE,
+            role=PlayerRole.SPYMASTER,
+            avatar_hash=None,
+        ),
+        PlayerRosterEntry(
+            player_name="near",
+            display_name="near",
+            team_color=TeamColor.RED,
+            role=PlayerRole.OPERATIVE,
+            avatar_hash=None,
+        ),
+        PlayerRosterEntry(
+            player_name="shadowsn",
+            display_name="shadowsn",
+            team_color=TeamColor.RED,
+            role=PlayerRole.SPYMASTER,
+            avatar_hash=None,
+        ),
+    ]
+    seeded_history = [
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="ty",
+            clue_text="PENETRATE",
+            clue_count="2",
+            timestamp_sec=0.0,
+            sequence_index=0,
+            confidence=0.99,
+        )
+    ]
+
+    observations = iter(
+        [
+            (
+                CounterObservation(value=1, confidence=0.95, raw_text="1", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+            (
+                CounterObservation(value=0, confidence=0.99, raw_text="0", variant_name="raw", score=4.0),
+                CounterObservation(value=9, confidence=0.95, raw_text="9", variant_name="raw", score=4.0),
+            ),
+        ]
+    )
+
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_rosters", lambda *args, **kwargs: [])
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_board_words", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_counter_observations", lambda *args, **kwargs: next(observations))
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner.parse_top_banner_text",
+        lambda frame, roi_config, ocr_backend: "TAP TO CONFIRM YOUR CHOICE",
+    )
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._parse_center_clue_banner",
+        lambda *args, **kwargs: (None, None),
+    )
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.parse_game_log", lambda *args, **kwargs: [])
+    monkeypatch.setattr("app.runtime.smoke.cycle.runner.has_play_next_game", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_events",
+        lambda *args, **kwargs: ([], {}, {}),
+    )
+
+    def fake_detect_board_reveal_guess_candidates(frame, *, timestamp_sec, **kwargs):
+        del frame, kwargs
+        if timestamp_sec < 1.0:
+            return {}
+        return {
+            (1, 0): GuessEvent(
+                player_name="unknown",
+                word="RAIL",
+                card_color=CardColor.BLUE,
+                timestamp_sec=timestamp_sec,
+                sequence_index=5,
+                confidence=0.82,
+            ),
+            (1, 1): GuessEvent(
+                player_name="unknown",
+                word="THORN",
+                card_color=CardColor.BLUE,
+                timestamp_sec=timestamp_sec,
+                sequence_index=6,
+                confidence=0.84,
+            ),
+        }
+
+    monkeypatch.setattr(
+        "app.runtime.smoke.cycle.runner._detect_board_reveal_guess_candidates",
+        fake_detect_board_reveal_guess_candidates,
+    )
+
+    result = smoke_parse_game_cycle(
+        vod_source=vod_source,
+        vod_url="debug_snapshots/clips/game3-full.ts",
+        start_sec=0.0,
+        duration_sec=3.0,
+        chunk_duration_sec=3.0,
+        roi_config=make_roi_config(),
+        ocr_backend=backend,
+        vod_id="2745360291",
+        seeded_roster=seeded_roster,
+        seeded_board_words=[f"WORD{index}" for index in range(25)],
+        seeded_history=seeded_history,
+    )
+
+    assert result.stop_reason == "counter_zero"
+    assert result.game_record is not None
+    assert len(result.game_record.turns) == 1
+    assert result.game_record.turns[0].clue_text == "PENETRATE"
+    assert [(guess.word, guess.card_color) for guess in result.game_record.turns[0].guesses] == [
+        ("RAIL", CardColor.BLUE),
+        ("THORN", CardColor.BLUE),
+    ]
+
+
+def test_codeof_residue_family_never_promotes_without_banner_support() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="luke",
+                clue_text="IRELAND",
+                clue_count="2",
+                timestamp_sec=238.0,
+                sequence_index=0,
+                confidence=0.99,
+            ),
+            GuessEvent(
+                player_name="unknown",
+                word="CODE",
+                card_color=CardColor.BLUE,
+                timestamp_sec=394.0,
+                sequence_index=1,
+                confidence=0.82,
+            ),
+            GuessEvent(
+                player_name="unknown",
+                word="SIGN",
+                card_color=CardColor.BLUE,
+                timestamp_sec=396.0,
+                sequence_index=2,
+                confidence=0.81,
+            ),
+        ]
+    )
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="IRELAND",
+        clue_count="2",
+        team_color=TeamColor.BLUE,
+        first_seen_ts=238.0,
+        last_seen_ts=396.0,
+        confidence=0.99,
+        sources={"visible_log"},
+    )
+
+    for clue_text, clue_count, timestamp_sec in [
+        ("IGNCODEOF", "1", 398.0),
+        ("IGNICODEOF", "1", 400.0),
+        ("IONECODEOF", "4", 402.0),
+        ("IGNCODEIOF", "4", 404.0),
+    ]:
+        promoted = _observe_clue_candidate(
+            state,
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="luke",
+                clue_text=clue_text,
+                clue_count=clue_count,
+                timestamp_sec=timestamp_sec,
+                sequence_index=0,
+                confidence=0.93,
+            ),
+            source="visible_log",
+            frame_phase="spymaster_entering_clue",
+            banner_observation=BannerObservation(
+                timestamp_sec=timestamp_sec,
+                top_banner_text="WAIT FOR YOUR TURN, luke IS GIVING A CLUE",
+                clue_text=None,
+                clue_count=None,
+            ),
+            timestamp_sec=timestamp_sec,
+            saw_same_frame_guesses=False,
+        )
+        assert promoted is None
+
+    assert state.clue_candidate_diagnostics
+    assert all(
+        "guess_residue" in diagnostic["contamination_flags"]
+        for diagnostic in state.clue_candidate_diagnostics
+    )
+
+
+def test_banner_supported_bath_replaces_stale_false_active_clue_during_guess_confirm() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="luke",
+                clue_text="IGNICODEOF",
+                clue_count="1",
+                timestamp_sec=490.0,
+                sequence_index=0,
+                confidence=0.73,
+            )
+        ]
+    )
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="IGNICODEOF",
+        clue_count="1",
+        team_color=TeamColor.BLUE,
+        first_seen_ts=490.0,
+        last_seen_ts=490.0,
+        confidence=0.73,
+        sources={"visible_log"},
+    )
+
+    first = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="luke",
+            clue_text="BATH",
+            clue_count="2",
+            timestamp_sec=494.0,
+            sequence_index=0,
+            confidence=0.92,
+        ),
+        source="visible_log",
+        frame_phase="guess_confirm",
+        banner_observation=BannerObservation(
+            timestamp_sec=494.0,
+            top_banner_text="TAP TO CONFIRM YOUR CHOICE",
+            clue_text="BATH",
+            clue_count="2",
+        ),
+        timestamp_sec=494.0,
+        saw_same_frame_guesses=False,
+    )
+    second = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="luke",
+            clue_text="BATH",
+            clue_count="2",
+            timestamp_sec=496.0,
+            sequence_index=0,
+            confidence=0.93,
+        ),
+        source="visible_log",
+        frame_phase="guess_confirm",
+        banner_observation=BannerObservation(
+            timestamp_sec=496.0,
+            top_banner_text="TAP TO CONFIRM YOUR CHOICE",
+            clue_text="BATH",
+            clue_count="2",
+        ),
+        timestamp_sec=496.0,
+        saw_same_frame_guesses=False,
+    )
+
+    assert first is None
+    assert second is not None
+    assert second.clue_text == "BATH"
+    assert second.clue_count == "2"
+
+
+def test_neutral_or_enemy_guess_closes_active_clue_window() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="luke",
+                clue_text="IRELAND",
+                clue_count="2",
+                timestamp_sec=238.0,
+                sequence_index=0,
+                confidence=0.99,
+            )
+        ]
+    )
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="IRELAND",
+        clue_count="2",
+        team_color=TeamColor.BLUE,
+        first_seen_ts=238.0,
+        last_seen_ts=288.0,
+        confidence=0.99,
+        sources={"banner", "visible_log"},
+    )
+
+    _close_active_clue_window_from_new_events(
+        state,
+        [
+            GuessEvent(
+                player_name="unknown",
+                word="PIT",
+                card_color=CardColor.BLACK,
+                timestamp_sec=288.0,
+                sequence_index=1,
+                confidence=0.88,
+            )
+        ],
+        timestamp_sec=288.0,
+    )
+
+    assert state.active_clue_window is None
+    assert state.recently_closed_clue is not None
+    assert state.recently_closed_clue.clue_text == "IRELAND"
+    assert state.recently_closed_clue.clue_count == "2"
+
+
+def test_repeated_banner_supported_language_replaces_closed_ireland_turn() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.BLUE,
+                spymaster_name="luke",
+                clue_text="IRELAND",
+                clue_count="2",
+                timestamp_sec=238.0,
+                sequence_index=0,
+                confidence=0.99,
+            ),
+            GuessEvent(
+                player_name="unknown",
+                word="PIT",
+                card_color=CardColor.BLACK,
+                timestamp_sec=288.0,
+                sequence_index=1,
+                confidence=0.88,
+            ),
+        ]
+    )
+    state.active_clue_window = ActiveClueWindow(
+        clue_text="IRELAND",
+        clue_count="2",
+        team_color=TeamColor.BLUE,
+        first_seen_ts=238.0,
+        last_seen_ts=288.0,
+        confidence=0.99,
+        sources={"banner", "visible_log"},
+    )
+    _close_active_clue_window_from_new_events(
+        state,
+        [state.history[-1]],
+        timestamp_sec=288.0,
+    )
+
+    first = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.RED,
+            spymaster_name="Cherry",
+            clue_text="LANGUAGE",
+            clue_count="2",
+            timestamp_sec=320.0,
+            sequence_index=0,
+            confidence=0.93,
+        ),
+        source="visible_log",
+        frame_phase="guess_confirm",
+        banner_observation=BannerObservation(
+            timestamp_sec=320.0,
+            top_banner_text="TAP TO CONFIRM YOUR CHOICE",
+            clue_text="LANGUAGE",
+            clue_count="2",
+        ),
+        timestamp_sec=320.0,
+        saw_same_frame_guesses=False,
+    )
+    assert state.active_clue_window is None
+    assert first is not None
+    assert first.clue_text == "LANGUAGE"
+    assert first.clue_count == "2"
+
+
+def test_closed_clue_same_text_weaker_count_does_not_reopen() -> None:
+    state = SmokeRuntimeState()
+    state.recently_closed_clue = RecentlyClosedClue(
+        clue_text="LANGUAGE",
+        clue_count="2",
+        team_color=TeamColor.RED,
+        closed_at_ts=331.0,
+        confidence=0.79,
+        sources={"banner", "visible_log"},
+    )
+
+    promoted = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="ty",
+            clue_text="LANGUAGE",
+            clue_count="1",
+            timestamp_sec=339.0,
+            sequence_index=0,
+            confidence=0.63,
+        ),
+        source="visible_log",
+        frame_phase="spymaster_entering_clue",
+        banner_observation=BannerObservation(
+            timestamp_sec=339.0,
+            top_banner_text="WAIT FOR YOUR TURN, Cherry IS GIVING A CLUE",
+            clue_text=None,
+            clue_count=None,
+        ),
+        timestamp_sec=339.0,
+        saw_same_frame_guesses=False,
+    )
+
+    assert promoted is None
+    assert state.clue_candidate_diagnostics
+    diagnostic = state.clue_candidate_diagnostics[-1]
+    assert diagnostic["clue_text"] == "LANGUAGE"
+    assert diagnostic["clue_count"] == "1"
+    assert diagnostic["open_new_turn_rejected"] is True
+
+
+def test_recently_closed_clue_residue_is_suppressed_but_new_banner_supported_different_clue_can_open() -> None:
+    state = SmokeRuntimeState(
+        history=[
+            ClueEvent(
+                team_color=TeamColor.RED,
+                spymaster_name="Cherry",
+                clue_text="LANGUAGE",
+                clue_count="2",
+                timestamp_sec=320.0,
+                sequence_index=0,
+                confidence=0.79,
+            )
+        ]
+    )
+    state.recently_closed_clue = RecentlyClosedClue(
+        clue_text="LANGUAGE",
+        clue_count="2",
+        team_color=TeamColor.RED,
+        closed_at_ts=331.0,
+        confidence=0.79,
+        sources={"banner", "visible_log"},
+    )
+
+    residue = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.RED,
+            spymaster_name="Cherry",
+            clue_text="LANGUAGE",
+            clue_count="1",
+            timestamp_sec=339.0,
+            sequence_index=0,
+            confidence=0.63,
+        ),
+        source="visible_log",
+        frame_phase="spymaster_entering_clue",
+        banner_observation=BannerObservation(
+            timestamp_sec=339.0,
+            top_banner_text="WAIT FOR YOUR TURN, Cherry IS GIVING A CLUE",
+            clue_text=None,
+            clue_count=None,
+        ),
+        timestamp_sec=339.0,
+        saw_same_frame_guesses=False,
+    )
+    first_banner = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="ty",
+            clue_text="BATH",
+            clue_count="2",
+            timestamp_sec=345.0,
+            sequence_index=0,
+            confidence=0.93,
+        ),
+        source="banner",
+        frame_phase="spymaster_entering_clue",
+        banner_observation=BannerObservation(
+            timestamp_sec=345.0,
+            top_banner_text="WAIT FOR YOUR TURN, ty IS GIVING A CLUE",
+            clue_text="BATH",
+            clue_count="2",
+        ),
+        timestamp_sec=345.0,
+        saw_same_frame_guesses=False,
+    )
+    next_clue = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="ty",
+            clue_text="BATH",
+            clue_count="2",
+            timestamp_sec=346.0,
+            sequence_index=0,
+            confidence=0.94,
+        ),
+        source="banner",
+        frame_phase="spymaster_entering_clue",
+        banner_observation=BannerObservation(
+            timestamp_sec=346.0,
+            top_banner_text="WAIT FOR YOUR TURN, ty IS GIVING A CLUE",
+            clue_text="BATH",
+            clue_count="2",
+        ),
+        timestamp_sec=346.0,
+        saw_same_frame_guesses=False,
+    )
+
+    assert residue is None
+    assert first_banner is None
+    assert next_clue is not None
+    assert next_clue.clue_text == "BATH"
+    assert next_clue.clue_count == "2"
+
+
+def test_recently_closed_exact_same_text_cross_team_drift_stays_suppressed_through_cooldown() -> None:
+    state = SmokeRuntimeState()
+    state.recently_closed_clue = RecentlyClosedClue(
+        clue_text="LANGUAGE",
+        clue_count="2",
+        team_color=TeamColor.RED,
+        closed_at_ts=331.0,
+        confidence=0.79,
+        sources={"banner", "visible_log"},
+    )
+
+    promoted = _observe_clue_candidate(
+        state,
+        ClueEvent(
+            team_color=TeamColor.BLUE,
+            spymaster_name="luke",
+            clue_text="LANGUAGE",
+            clue_count="2",
+            timestamp_sec=362.0,
+            sequence_index=0,
+            confidence=0.78,
+        ),
+        source="visible_log",
+        frame_phase="operatives_guessing",
+        banner_observation=BannerObservation(
+            timestamp_sec=362.0,
+            top_banner_text="WAIT FOR YOUR TURN, luke IS GIVING A CLUE",
+            clue_text="LANGUAGE",
+            clue_count="2",
+        ),
+        timestamp_sec=362.0,
+        saw_same_frame_guesses=False,
+    )
+
+    assert promoted is None
+    assert state.clue_candidate_diagnostics
+    diagnostic = state.clue_candidate_diagnostics[-1]
+    assert diagnostic["clue_text"] == "LANGUAGE"
+    assert diagnostic["clue_count"] == "2"
+    assert diagnostic["open_new_turn_rejected"] is True
 
 
 def test_locked_board_does_not_replace_on_small_or_equal_quality_change() -> None:

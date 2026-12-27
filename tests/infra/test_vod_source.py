@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -110,6 +111,44 @@ def test_iter_window_frames_uses_stream_url_when_available() -> None:
     assert "https://media.example/vod.m3u8" in processes[0].command
 
 
+def test_iter_window_frames_adds_hwaccel_for_seekable_inputs() -> None:
+    frames_blob = _jpeg_bytes((255, 0, 0))
+    processes: list[FakeProcess] = []
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        process = FakeProcess(command, frames_blob)
+        process.stdin = None  # type: ignore[assignment]
+        processes.append(process)
+        return process
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        ffmpeg_hwaccel="cuda",
+        stream_session_factory=lambda: FakeSession(FakeUrlStream("https://media.example/vod.m3u8")),
+        popen_factory=popen_factory,
+    )
+
+    frames = list(
+        source.iter_window_frames(
+            "https://twitch.tv/videos/1",
+            start_sec=10.0,
+            duration_sec=1.0,
+            fps=1.0,
+        )
+    )
+
+    assert len(frames) == 1
+    assert processes[0].command[:6] == [
+        "ffmpeg-test",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-hwaccel",
+        "cuda",
+    ]
+
+
 def test_iter_window_frames_falls_back_to_pipe_input() -> None:
     frames_blob = _jpeg_bytes((10, 20, 30))
     stream = FakePipeStream(b"stream-bytes")
@@ -143,6 +182,73 @@ def test_iter_window_frames_falls_back_to_pipe_input() -> None:
     assert "pipe:0" in process_holder["process"].command
 
 
+def test_iter_window_frames_does_not_use_hwaccel_for_pipe_input() -> None:
+    frames_blob = _jpeg_bytes((10, 20, 30))
+    stream = FakePipeStream(b"stream-bytes")
+    process_holder: dict[str, FakeProcess] = {}
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        process = FakeProcess(command, frames_blob)
+        process_holder["process"] = process
+        return process
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        ffmpeg_hwaccel="cuda",
+        stream_session_factory=lambda: FakeSession(stream),
+        popen_factory=popen_factory,
+    )
+
+    frames = list(
+        source.iter_window_frames(
+            "https://twitch.tv/videos/2",
+            start_sec=5.0,
+            duration_sec=1.0,
+            fps=1.0,
+        )
+    )
+
+    assert len(frames) == 1
+    assert "-hwaccel" not in process_holder["process"].command
+
+
+def test_iter_window_frames_falls_back_to_software_decode_after_hwaccel_failure() -> None:
+    frames_blob = _jpeg_bytes((255, 0, 0))
+    processes: list[FakeProcess] = []
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        returncode = 1 if "-hwaccel" in command else 0
+        process = FakeProcess(command, frames_blob, returncode=returncode)
+        process.stdin = None  # type: ignore[assignment]
+        if returncode:
+            process.stderr = io.BytesIO(b"hw decode failed")
+        processes.append(process)
+        return process
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        ffmpeg_hwaccel="cuda",
+        stream_session_factory=lambda: FakeSession(FakeUrlStream("https://media.example/vod.m3u8")),
+        popen_factory=popen_factory,
+    )
+
+    frames = list(
+        source.iter_window_frames(
+            "https://twitch.tv/videos/1",
+            start_sec=10.0,
+            duration_sec=1.0,
+            fps=1.0,
+        )
+    )
+
+    assert len(frames) == 1
+    assert len(processes) == 2
+    assert "-hwaccel" in processes[0].command
+    assert "-hwaccel" not in processes[1].command
+
+
 def test_iter_window_frames_raises_on_ffmpeg_error() -> None:
     def popen_factory(command: list[str], **kwargs) -> FakeProcess:
         del kwargs
@@ -165,3 +271,90 @@ def test_iter_window_frames_raises_on_ffmpeg_error() -> None:
                 fps=1.0,
             )
         )
+
+
+def test_export_frame_uses_seekable_input_with_hwaccel() -> None:
+    processes: list[FakeProcess] = []
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        process = FakeProcess(command, b"")
+        process.stdin = None  # type: ignore[assignment]
+        processes.append(process)
+        return process
+
+    temp_dir = Path("build/test-temp/vod-source-export")
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    source_file = temp_dir / "cached.ts"
+    source_file.write_bytes(b"fake-transport-stream")
+    output_path = temp_dir / "frame.png"
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        ffmpeg_hwaccel="cuda",
+        popen_factory=popen_factory,
+    )
+
+    exported = source.export_frame(str(source_file), 12.5, output_path)
+
+    assert exported == output_path
+    assert processes[0].command == [
+        "ffmpeg-test",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-hwaccel",
+        "cuda",
+        "-ss",
+        "12.500",
+        "-i",
+        str(source_file),
+        "-frames:v",
+        "1",
+        "-y",
+        str(output_path),
+    ]
+
+
+def test_export_frame_retries_without_hwaccel_after_failure() -> None:
+    processes: list[FakeProcess] = []
+
+    def popen_factory(command: list[str], **kwargs) -> FakeProcess:
+        del kwargs
+        returncode = 1 if "-hwaccel" in command else 0
+        process = FakeProcess(command, b"", returncode=returncode)
+        process.stdin = None  # type: ignore[assignment]
+        if returncode:
+            process.stderr = io.BytesIO(b"hw export failed")
+        processes.append(process)
+        return process
+
+    temp_dir = Path("build/test-temp/vod-source-export-fallback")
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    source_file = temp_dir / "cached.ts"
+    source_file.write_bytes(b"fake-transport-stream")
+    output_path = temp_dir / "frame.jpg"
+
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        ffmpeg_hwaccel="cuda",
+        popen_factory=popen_factory,
+    )
+
+    source.export_frame(str(source_file), 7.0, output_path, image_format="jpg", jpeg_quality=4)
+
+    assert len(processes) == 2
+    assert "-hwaccel" in processes[0].command
+    assert "-hwaccel" not in processes[1].command
+    assert ["-q:v", "4"] == processes[1].command[10:12]
+
+
+def test_export_frame_requires_seekable_input_source() -> None:
+    source = VodSource(
+        ffmpeg_path="ffmpeg-test",
+        stream_session_factory=lambda: FakeSession(FakePipeStream(b"stream-bytes")),
+        popen_factory=lambda command, **kwargs: FakeProcess(command, b""),
+    )
+
+    with pytest.raises(VodSourceError, match="seekable input source"):
+        source.export_frame("https://twitch.tv/videos/4", 1.0, "build/test-temp/frame.png")
