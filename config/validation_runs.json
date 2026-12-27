@@ -1,0 +1,58 @@
+{
+  "truth_json": "config/manual_truth/games.json",
+  "roi_config": "config/rois.example.json",
+  "vod_url": "https://www.twitch.tv/videos/2754542837",
+  "defaults": {
+    "chunk_duration": 30,
+    "idle_fps": 0.5,
+    "active_fps": 1,
+    "ocr_backend": "easyocr",
+    "ocr_device": "gpu:0",
+    "debug_mode": "lean",
+    "parse_goal": "stats",
+    "visible_log_mode": "semantic_fast",
+    "selector_attribution": true,
+    "selector_window_sec": 1.5,
+    "selector_fps": 4,
+    "checkpoint_interval": 30,
+    "stream_quality": "best",
+    "ffmpeg_path": "C:/ffmpeg/bin/ffmpeg.exe",
+    "process_timeout": 3600,
+    "vod_cache_dir": "build/vod-cache",
+    "cache_policy": "write"
+  },
+  "games": {
+    "game1": {
+      "start": 450,
+      "duration": 970,
+      "seed_json": "config/manual_seeds/game1.json",
+      "output_dir": "build/validation/vod2754542837-game1-0730-2340",
+      "vod_id": "2754542837",
+      "game_index": 1
+    },
+    "game2": {
+      "start": 1585,
+      "duration": 1535,
+      "seed_json": "config/manual_seeds/game2.json",
+      "output_dir": "build/validation/vod2754542837-game2-2625-5200",
+      "vod_id": "2754542837",
+      "game_index": 2
+    },
+    "game3": {
+      "start": 3180,
+      "duration": 828,
+      "seed_json": "config/manual_seeds/game3.json",
+      "output_dir": "build/validation/vod2754542837-game3-5300-10648",
+      "vod_id": "2754542837",
+      "game_index": 3
+    },
+    "game4": {
+      "start": 4272,
+      "duration": 1071,
+      "seed_json": "config/manual_seeds/game4.json",
+      "output_dir": "build/validation/vod2754542837-game4-11112-12903",
+      "vod_id": "2754542837",
+      "game_index": 4
+    }
+  }
+}

@@ -41,11 +41,15 @@ def _truth_games(payload: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _parsed_games(payload: dict[str, Any]) -> dict[str, Any]:
+def _parsed_games(payload: dict[str, Any], *, game_key_override: str | None = None) -> dict[str, Any]:
     if "games" in payload and isinstance(payload["games"], dict):
         return payload["games"]
+    game_record = payload.get("game_record")
+    if isinstance(game_record, dict):
+        game_key = str(game_key_override or payload.get("game_key") or f"game{int(game_record.get('game_index', 0)) + 1}")
+        return {game_key: game_record}
     if isinstance(payload.get("turns"), list) and "winner_team" in payload:
-        game_key = str(payload.get("game_key") or "game")
+        game_key = str(game_key_override or payload.get("game_key") or "game")
         return {game_key: payload}
     return {
         key: value
@@ -75,15 +79,101 @@ def _parsed_guesses(turn: dict[str, Any]) -> list[dict[str, Any]]:
     return [guess for guess in guesses if isinstance(guess, dict)]
 
 
+def _parsed_guess_selector(guess: dict[str, Any]) -> Any:
+    selector_name = guess.get("selector_name")
+    if selector_name not in {None, ""}:
+        return selector_name
+    return guess.get("player_name")
+
+
+def _parsed_roster(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    roster = payload.get("roster")
+    if isinstance(roster, list):
+        return [item for item in roster if isinstance(item, dict)]
+    game_record = payload.get("game_record")
+    if isinstance(game_record, dict):
+        players = game_record.get("players")
+        if isinstance(players, list):
+            return [item for item in players if isinstance(item, dict)]
+    return []
+
+
+def _parsed_board_words(payload: dict[str, Any]) -> list[Any]:
+    board_words = payload.get("board_words")
+    if isinstance(board_words, list):
+        return board_words
+    game_record = payload.get("game_record")
+    if isinstance(game_record, dict):
+        nested_board_words = game_record.get("board_words")
+        if isinstance(nested_board_words, list):
+            return nested_board_words
+    return []
+
+
+def _identity_key(player: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        _normalize_name(player.get("display_name") or player.get("player_name")),
+        _normalize_name(player.get("team_color")),
+        _normalize_name(player.get("role")),
+    )
+
+
+def _compare_manual_seed_fixture(
+    *,
+    truth_payload: dict[str, Any],
+    parsed_payload: dict[str, Any],
+) -> list[dict[str, Any]]:
+    mismatches: list[dict[str, Any]] = []
+    truth_board_words = truth_payload.get("board_words")
+    if isinstance(truth_board_words, list):
+        parsed_board_words = _parsed_board_words(parsed_payload)
+        normalized_truth_words = [_normalize_word(word) for word in truth_board_words]
+        normalized_parsed_words = [_normalize_word(word) for word in parsed_board_words]
+        if normalized_parsed_words != normalized_truth_words:
+            mismatches.append(
+                {
+                    "kind": "board_words",
+                    "expected": normalized_truth_words,
+                    "actual": normalized_parsed_words,
+                }
+            )
+
+    truth_roster = truth_payload.get("roster")
+    if isinstance(truth_roster, list):
+        parsed_roster = _parsed_roster(parsed_payload)
+        truth_identities = sorted(
+            _identity_key(player)
+            for player in truth_roster
+            if isinstance(player, dict)
+        )
+        parsed_identities = sorted(_identity_key(player) for player in parsed_roster)
+        if parsed_identities != truth_identities:
+            mismatches.append(
+                {
+                    "kind": "roster",
+                    "expected": truth_identities,
+                    "actual": parsed_identities,
+                }
+            )
+    return mismatches
+
+
 def compare_truth_to_parsed(
     *,
     truth_payload: dict[str, Any],
     parsed_payload: dict[str, Any],
+    game_key: str | None = None,
 ) -> dict[str, Any]:
     truth_games = _truth_games(truth_payload)
-    parsed_games = _parsed_games(parsed_payload)
+    if game_key is not None and game_key in truth_games:
+        truth_games = {game_key: truth_games[game_key]}
+    parsed_games = _parsed_games(parsed_payload, game_key_override=game_key)
     report_games: dict[str, Any] = {}
-    total_mismatches = 0
+    fixture_mismatches = _compare_manual_seed_fixture(
+        truth_payload=truth_payload,
+        parsed_payload=parsed_payload,
+    )
+    total_mismatches = len(fixture_mismatches)
 
     for game_key, truth_game in truth_games.items():
         parsed_game = parsed_games.get(game_key)
@@ -98,7 +188,7 @@ def compare_truth_to_parsed(
             total_mismatches += 1
             continue
 
-        if _normalize_name(parsed_game.get("winner_team")) != _normalize_name(truth_game.get("winner_team")):
+        if "winner_team" in truth_game and _normalize_name(parsed_game.get("winner_team")) != _normalize_name(truth_game.get("winner_team")):
             mismatches.append(
                 {
                     "kind": "winner_team",
@@ -207,7 +297,7 @@ def compare_truth_to_parsed(
                     expected = truth_guess.get(field_name)
                     if expected in {None, ""}:
                         continue
-                    actual = parsed_guess.get(field_name)
+                    actual = _parsed_guess_selector(parsed_guess) if field_name == "selector_name" else parsed_guess.get(field_name)
                     if normalizer(actual) != normalizer(expected):
                         mismatches.append(
                             {
@@ -240,6 +330,10 @@ def compare_truth_to_parsed(
     return {
         "truth_source": truth_payload.get("source"),
         "total_mismatches": total_mismatches,
+        "fixture": {
+            "status": "ok" if not fixture_mismatches else "mismatch",
+            "mismatches": fixture_mismatches,
+        },
         "games": report_games,
     }
 
@@ -252,6 +346,22 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"Total mismatches: `{report.get('total_mismatches', 0)}`",
         "",
     ]
+    fixture_report = report.get("fixture", {})
+    fixture_mismatches = fixture_report.get("mismatches", []) if isinstance(fixture_report, dict) else []
+    if fixture_mismatches:
+        lines.append("## Fixture")
+        lines.append("")
+        lines.append(f"Status: `{fixture_report.get('status', 'unknown')}`")
+        for mismatch in fixture_mismatches:
+            kind = mismatch.get("kind")
+            if kind == "board_words":
+                lines.append("- board words differ from manual truth")
+                continue
+            if kind == "roster":
+                lines.append("- roster differs from manual truth")
+                continue
+            lines.append(f"- {json.dumps(mismatch, ensure_ascii=True)}")
+        lines.append("")
     for game_key, game_report in report.get("games", {}).items():
         lines.append(f"## {game_key}")
         lines.append("")
@@ -331,6 +441,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--parsed-json", required=True)
     parser.add_argument("--output-json", default=None)
     parser.add_argument("--output-md", default=None)
+    parser.add_argument("--game-key", default=None, help="Override parsed single-game artifact key, e.g. game3.")
     return parser.parse_args()
 
 
@@ -341,6 +452,7 @@ def main() -> int:
     report = compare_truth_to_parsed(
         truth_payload=truth_payload,
         parsed_payload=parsed_payload,
+        game_key=args.game_key,
     )
     if args.output_json:
         Path(args.output_json).write_text(

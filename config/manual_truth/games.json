@@ -1,0 +1,357 @@
+{
+  "source": "visual-manual-review",
+  "games": {
+    "game1": {
+      "winner_team": "blue",
+      "win_reason": "counter_zero",
+      "turns": [
+        {
+          "turn_index": 0,
+          "team_color": "red",
+          "spymaster_name": "arker",
+          "clue_text": "TEETH",
+          "clue_count": "1",
+          "events": [
+            { "event_type": "guess", "word": "DENTIST", "card_color": "red", "result": "correct", "selector_name": "fembluca" }
+          ]
+        },
+        {
+          "turn_index": 1,
+          "team_color": "blue",
+          "spymaster_name": "rush",
+          "clue_text": "UNDERWATER",
+          "clue_count": "3",
+          "events": [
+            { "event_type": "guess", "word": "ATLANTIS", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "STREAM", "card_color": "red", "result": "enemy", "selector_name": "ty" }
+          ]
+        },
+        {
+          "turn_index": 2,
+          "team_color": "red",
+          "spymaster_name": "arker",
+          "clue_text": "TABLE",
+          "clue_count": "1",
+          "events": [
+            { "event_type": "guess", "word": "DESK", "card_color": "red", "result": "correct", "selector_name": "Cherry" }
+          ]
+        },
+        {
+          "turn_index": 3,
+          "team_color": "blue",
+          "spymaster_name": "rush",
+          "clue_text": "BLUSH",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "POWDER", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "PEACH", "card_color": "blue", "result": "correct", "selector_name": "Drew" },
+            { "event_type": "guess", "word": "SAIL", "card_color": "blue", "result": "correct", "selector_name": "ty" }
+          ]
+        },
+        {
+          "turn_index": 4,
+          "team_color": "red",
+          "spymaster_name": "arker",
+          "clue_text": "LANDMARKS",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "SKYSCRAPER", "card_color": "red", "result": "correct", "selector_name": "Cherry" },
+            { "event_type": "guess", "word": "TELESCOPE", "card_color": "red", "result": "correct", "selector_name": "Cherry" }
+          ]
+        },
+        {
+          "turn_index": 5,
+          "team_color": "blue",
+          "spymaster_name": "rush",
+          "clue_text": "THROW",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "PITCH", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "SPIKE", "card_color": "blue", "result": "correct", "selector_name": "Drew" }
+          ]
+        },
+        {
+          "turn_index": 6,
+          "team_color": "red",
+          "spymaster_name": "arker",
+          "clue_text": "MOONWALK",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "POP", "card_color": "red", "result": "correct", "selector_name": "Cherry" },
+            { "event_type": "guess", "word": "KID", "card_color": "neutral", "result": "neutral", "selector_name": "Cherry" }
+          ]
+        },
+        {
+          "turn_index": 7,
+          "team_color": "blue",
+          "spymaster_name": "rush",
+          "clue_text": "RIFF",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "BASS", "card_color": "blue", "result": "correct", "selector_name": "Drew" },
+            { "event_type": "guess", "word": "TRICK", "card_color": "blue", "result": "correct", "selector_name": "Drew" }
+          ]
+        }
+      ]
+    },
+    "game2": {
+      "turns": [
+        { "turn_index": 0, "team_color": "red", "spymaster_name": "revel", "clue_text": "TERRY", "clue_count": "3", "events": [] },
+        {
+          "turn_index": 1,
+          "team_color": "blue",
+          "spymaster_name": "Drew",
+          "clue_text": "TECH",
+          "clue_count": "3",
+          "events": [
+            { "event_type": "guess", "word": "DENTIST", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "SCREEN", "card_color": "neutral", "result": "neutral", "selector_name": "ty" }
+          ]
+        },
+        {
+          "turn_index": 2,
+          "team_color": "red",
+          "spymaster_name": "revel",
+          "clue_text": "COUNTRY",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "CANADA", "card_color": "red", "result": "correct", "selector_name": "arker" },
+            { "event_type": "guess", "word": "GREECE", "card_color": "red", "result": "correct", "selector_name": "arker" }
+          ]
+        },
+        {
+          "turn_index": 3,
+          "team_color": "blue",
+          "spymaster_name": "Drew",
+          "clue_text": "TRANSIT",
+          "clue_count": "3",
+          "events": [
+            { "event_type": "guess", "word": "TRACK", "card_color": "red", "result": "enemy", "selector_name": "ty" }
+          ]
+        },
+        {
+          "turn_index": 4,
+          "team_color": "red",
+          "spymaster_name": "revel",
+          "clue_text": "RENOVATION",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "SAW", "card_color": "red", "result": "correct", "selector_name": "arker" },
+            { "event_type": "guess", "word": "SAW", "card_color": "red", "result": "correct", "selector_name": "arker" }
+          ]
+        },
+        {
+          "turn_index": 5,
+          "team_color": "blue",
+          "spymaster_name": "Drew",
+          "clue_text": "SPACE",
+          "clue_count": "infinity",
+          "events": [
+            { "event_type": "guess", "word": "JUPITER", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "MISSILE", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "TOKYO", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "CANE", "card_color": "neutral", "result": "neutral", "selector_name": "ty" }
+          ]
+        },
+        {
+          "turn_index": 6,
+          "team_color": "red",
+          "spymaster_name": "revel",
+          "clue_text": "CHAMBER",
+          "clue_count": "4",
+          "events": [
+            { "event_type": "guess", "word": "CAVE", "card_color": "red", "result": "correct", "selector_name": "arker" },
+            { "event_type": "guess", "word": "CRYSTAL", "card_color": "blue", "result": "enemy", "selector_name": "arker" }
+          ]
+        },
+        { "turn_index": 7, "team_color": "blue", "spymaster_name": "Drew", "clue_text": "ELDERLY", "clue_count": "1", "events": [] },
+        {
+          "turn_index": 8,
+          "team_color": "red",
+          "spymaster_name": "revel",
+          "clue_text": "POLLINATE",
+          "clue_count": "3",
+          "events": [
+            { "event_type": "guess", "word": "BUG", "card_color": "red", "result": "correct", "selector_name": "arker" },
+            { "event_type": "guess", "word": "CUP", "card_color": "neutral", "result": "neutral", "selector_name": "arker" }
+          ]
+        },
+        {
+          "turn_index": 9,
+          "team_color": "blue",
+          "spymaster_name": "Drew",
+          "clue_text": "ELDERLY",
+          "clue_count": "1",
+          "events": [
+            { "event_type": "guess", "word": "GRANDFATHER", "card_color": "blue", "result": "correct", "selector_name": "ty" }
+          ]
+        }
+      ]
+    },
+    "game3": {
+      "winner_team": "blue",
+      "win_reason": "counter_zero",
+      "turns": [
+        {
+          "turn_index": 0,
+          "team_color": "red",
+          "spymaster_name": "Cherry",
+          "clue_text": "WOMEN",
+          "clue_count": "3",
+          "events": [
+            { "event_type": "guess", "word": "PURSE", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "GOLDILOCKS", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "JEWELER", "card_color": "blue", "result": "enemy", "selector_name": "revel" }
+          ]
+        },
+        {
+          "turn_index": 1,
+          "team_color": "blue",
+          "spymaster_name": "luke",
+          "clue_text": "IRELAND",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "LEPRECHAUN", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "EUROPE", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "PIT", "card_color": "neutral", "result": "neutral", "selector_name": "Drew" }
+          ]
+        },
+        {
+          "turn_index": 2,
+          "team_color": "red",
+          "spymaster_name": "Cherry",
+          "clue_text": "LANGUAGE",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "SIGN", "card_color": "red", "result": "correct", "selector_name": "revel" },
+            { "event_type": "guess", "word": "CODE", "card_color": "red", "result": "correct", "selector_name": "revel" },
+            { "event_type": "guess", "word": "OPERA", "card_color": "blue", "result": "enemy", "selector_name": "revel" }
+          ]
+        },
+        {
+          "turn_index": 3,
+          "team_color": "blue",
+          "spymaster_name": "luke",
+          "clue_text": "BATH",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "GROOM", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "FEVER", "card_color": "blue", "result": "correct", "selector_name": "Drew" },
+            { "event_type": "turn_end_marker", "marker": "green_checkmark", "selector_name": "Drew" }
+          ]
+        },
+        {
+          "turn_index": 4,
+          "team_color": "red",
+          "spymaster_name": "Cherry",
+          "clue_text": "SPIDER",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "WEB", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "ANGEL", "card_color": "red", "result": "correct", "selector_name": "shadowsn" },
+            { "event_type": "guess", "word": "GREENHOUSE", "card_color": "red", "result": "correct", "selector_name": "near" }
+          ]
+        },
+        {
+          "turn_index": 5,
+          "team_color": "blue",
+          "spymaster_name": "luke",
+          "clue_text": "PENETRATE",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "RAIL", "card_color": "blue", "result": "correct", "selector_name": "ty" },
+            { "event_type": "guess", "word": "THORN", "card_color": "blue", "result": "correct", "selector_name": "Drew" }
+          ]
+        }
+      ]
+    },
+    "game4": {
+      "turns": [
+        {
+          "turn_index": 0,
+          "team_color": "red",
+          "spymaster_name": "shadowsn",
+          "clue_text": "PROM",
+          "clue_count": "4",
+          "events": [
+            { "event_type": "guess", "word": "SUIT", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "COLLAR", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "CROWN", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "turn_end_marker", "marker": "green_checkmark", "selector_name": "near" }
+          ]
+        },
+        {
+          "turn_index": 1,
+          "team_color": "blue",
+          "spymaster_name": "ty",
+          "clue_text": "ANIMAL",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "DRAGON", "card_color": "blue", "result": "correct", "selector_name": "Drew" },
+            { "event_type": "guess", "word": "BACON", "card_color": "blue", "result": "correct", "selector_name": "Cherry" },
+            { "event_type": "turn_end_marker", "marker": "green_checkmark", "selector_name": "Cherry" }
+          ]
+        },
+        {
+          "turn_index": 2,
+          "team_color": "red",
+          "spymaster_name": "shadowsn",
+          "clue_text": "LEATHER",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "GLOVE", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "CRAFT", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "turn_end_marker", "marker": "green_checkmark", "selector_name": "near" }
+          ]
+        },
+        {
+          "turn_index": 3,
+          "team_color": "blue",
+          "spymaster_name": "ty",
+          "clue_text": "PUNCH",
+          "clue_count": "3",
+          "events": [
+            { "event_type": "guess", "word": "HIT", "card_color": "blue", "result": "correct", "selector_name": "Drew" },
+            { "event_type": "guess", "word": "BLOCK", "card_color": "blue", "result": "correct", "selector_name": "luke" },
+            { "event_type": "guess", "word": "FACE", "card_color": "blue", "result": "correct", "selector_name": "Drew" },
+            { "event_type": "turn_end_marker", "marker": "green_checkmark", "selector_name": "Cherry" }
+          ]
+        },
+        {
+          "turn_index": 4,
+          "team_color": "red",
+          "spymaster_name": "shadowsn",
+          "clue_text": "TRAFFIC",
+          "clue_count": "2",
+          "events": [
+            { "event_type": "guess", "word": "STREET", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "turn_end_marker", "marker": "green_checkmark", "selector_name": "near" }
+          ]
+        },
+        {
+          "turn_index": 5,
+          "team_color": "blue",
+          "spymaster_name": "ty",
+          "clue_text": "CONSTITUTIONS",
+          "clue_count": "infinity",
+          "events": [
+            { "event_type": "guess", "word": "PENTAGON", "card_color": "blue", "result": "correct", "selector_name": "Cherry" },
+            { "event_type": "guess", "word": "PAGE", "card_color": "neutral", "result": "neutral", "selector_name": "Cherry" }
+          ]
+        },
+        {
+          "turn_index": 6,
+          "team_color": "red",
+          "spymaster_name": "shadowsn",
+          "clue_text": "HELMET",
+          "clue_count": "infinity",
+          "events": [
+            { "event_type": "guess", "word": "SCUBA DIVER", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "HEART", "card_color": "red", "result": "correct", "selector_name": "near" },
+            { "event_type": "guess", "word": "ROUND", "card_color": "red", "result": "correct", "selector_name": "near" }
+          ]
+        }
+      ]
+    }
+  }
+}
